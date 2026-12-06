@@ -73,7 +73,12 @@ marked user cache.
 `build.yml` tests and builds macOS universal, Windows x64/arm64 and static
 Linux x64/arm64 artifacts. It runs the reference resolver matrix and pinned
 tool4d smoke tests on macOS and Windows. `bump.yml` opens a reviewable version
-bump PR without publishing. `release.yml` requires the tag to match
+bump PR without publishing. Enable **Allow GitHub Actions to create and approve
+pull requests** in the repository's Actions workflow permissions. A retry reuses
+an existing branch only when its version files exactly match the proposed bump
+and it contains no unrelated changes; it reuses an open PR or creates the missing
+one without overwriting the branch. Conflicting branches and closed PRs fail
+explicitly. `release.yml` requires the tag to match
 `Cargo.toml`, all build/smoke jobs to pass, and Apple notarization and
 verification before creating a release. The token-using tool4d smoke job is
 skipped for pull requests from forks; release runs do not skip it.
