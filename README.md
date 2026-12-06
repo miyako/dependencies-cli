@@ -26,3 +26,7 @@ experimental and must not be used as a production installer.
 
 An in-memory graph core covers a subset of the reference's precedence,
 conflict and cycle behavior. It is not connected to the CLI.
+
+The experimental provider transport rejects non-public destinations and pins
+validated DNS results to prevent redirects from reaching private addresses. It
+does not use proxy environment variables; proxy support needs a safe design.
