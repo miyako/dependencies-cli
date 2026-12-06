@@ -1,10 +1,13 @@
-use crate::archive::{safe_extract, sha256, sha256_file};
-use crate::receipt::{safe_component_name, tree_sha256, Receipt, ReceiptComponent};
+use crate::archive::{safe_extract_bytes, sha256};
+use crate::receipt::{safe_component_name, tree_sha256_dir, Receipt, ReceiptComponent};
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::fs::Dir;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
+use sha2::{Digest, Sha256};
+use std::fs::File;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use thiserror::Error;
 
 const RECEIPT: &str = ".dependencies-cli.json";
@@ -35,18 +38,16 @@ struct Journal {
     new_receipt: String,
     #[serde(default)]
     no_receipt: bool,
+    #[serde(default)]
+    receipt_transaction: bool,
 }
 
 pub struct Installer {
-    components: PathBuf,
+    directory: Dir,
 }
 
-fn regular_dir(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_dir())
-}
-
-fn present(path: &Path) -> Result<bool, InstallError> {
-    match fs::symlink_metadata(path) {
+fn present(directory: &Dir, name: &str) -> Result<bool, InstallError> {
+    match directory.symlink_metadata(name) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(io(error)),
@@ -60,104 +61,137 @@ fn valid_digest(digest: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn file_digest(path: &Path) -> Result<Option<String>, InstallError> {
-    match fs::symlink_metadata(path) {
+fn file_digest(directory: &Dir, name: &str) -> Result<Option<String>, InstallError> {
+    match directory.symlink_metadata(name) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(InstallError::Io(error.to_string())),
         Ok(metadata) if !metadata.file_type().is_file() => Err(InstallError::Invalid(format!(
             "{} is not a regular file",
-            path.display()
+            name
         ))),
-        Ok(_) => sha256_file(path)
-            .map(Some)
-            .map_err(|error| InstallError::Io(error.to_string())),
+        Ok(_) => {
+            let mut file =
+                crate::safe_fs::open_regular_at(directory, Path::new(name)).map_err(io)?;
+            let mut hasher = Sha256::new();
+            let mut buffer = [0u8; 65536];
+            let mut total = 0u64;
+            loop {
+                let count = file.read(&mut buffer).map_err(io)?;
+                if count == 0 {
+                    break;
+                }
+                total = total
+                    .checked_add(count as u64)
+                    .ok_or_else(|| InstallError::Invalid("file size overflow".into()))?;
+                if total > 16 * 1024 * 1024 {
+                    return Err(InstallError::Invalid(
+                        "transaction file exceeds size limit".into(),
+                    ));
+                }
+                hasher.update(&buffer[..count]);
+            }
+            Ok(Some(hex::encode(hasher.finalize())))
+        }
     }
 }
 
-fn tree(path: &Path) -> Result<String, InstallError> {
-    tree_sha256(path).map_err(InstallError::Invalid)
+fn tree(directory: &Dir, name: &str) -> Result<String, InstallError> {
+    let child = directory.open_dir_nofollow(name).map_err(io)?;
+    tree_sha256_dir(&child).map_err(InstallError::Invalid)
 }
 
 fn io(error: std::io::Error) -> InstallError {
     InstallError::Io(error.to_string())
 }
 
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-fn rename_noreplace(source: &Path, target: &Path) -> std::io::Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    let source = CString::new(source.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
-    let target = CString::new(target.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    let result = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            source.as_ptr(),
-            libc::AT_FDCWD,
-            target.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    #[cfg(target_os = "macos")]
-    let result = unsafe { libc::renamex_np(source.as_ptr(), target.as_ptr(), libc::RENAME_EXCL) };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
+fn write_new(directory: &Dir, name: &str, bytes: &[u8]) -> Result<(), InstallError> {
+    let mut options = cap_std::fs::OpenOptions::new();
+    options
+        .write(true)
+        .create_new(true)
+        .follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
+    let mut file = directory.open_with(name, &options).map_err(io)?;
+    file.write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(io)
 }
 
-#[cfg(windows)]
-fn rename_noreplace(source: &Path, target: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
-    let target: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
-    let result = unsafe {
-        windows_sys::Win32::Storage::FileSystem::MoveFileW(source.as_ptr(), target.as_ptr())
-    };
-    if result != 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
+fn publish_file(directory: &Dir, name: &str, bytes: &[u8]) -> Result<(), InstallError> {
+    let temporary = crate::safe_fs::random_name(".dependencies-cli-tmp-").map_err(io)?;
+    if let Err(error) = write_new(directory, &temporary, bytes) {
+        if present(directory, &temporary)? {
+            directory.remove_file(&temporary).map_err(io)?;
+        }
+        return Err(error);
     }
+    if let Err(error) = crate::safe_fs::rename_noreplace(directory, &temporary, directory, name) {
+        directory.remove_file(&temporary).map_err(io)?;
+        return Err(io(error));
+    }
+    Ok(())
 }
 
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    windows
-)))]
-fn rename_noreplace(_source: &Path, _target: &Path) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "atomic no-replace rename unavailable",
-    ))
+fn validate_stage_cleanup(stage: &Dir, journal: &Journal) -> Result<(), InstallError> {
+    for entry in stage.entries().map_err(io)? {
+        let entry = entry.map_err(io)?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| InstallError::Recovery("non-UTF-8 staging entry".into()))?;
+        let valid = match name.as_str() {
+            "new" => tree(stage, "new")? == journal.new_tree,
+            "old" => Some(tree(stage, "old")?) == journal.old_tree,
+            "receipt.new" if journal.receipt_transaction => {
+                file_digest(stage, "receipt.new")?.as_deref() == Some(journal.new_receipt.as_str())
+            }
+            "old-receipt" if journal.receipt_transaction => {
+                file_digest(stage, "old-receipt")? == journal.old_receipt
+            }
+            "committed" if journal.no_receipt => {
+                file_digest(stage, "committed")?.as_deref()
+                    == Some(sha256(journal.new_tree.as_bytes()).as_str())
+            }
+            "archive.zip" if !journal.receipt_transaction => stage
+                .symlink_metadata("archive.zip")
+                .map_err(io)?
+                .file_type()
+                .is_file(),
+            "extract" if !journal.receipt_transaction => {
+                let extract = stage.open_dir_nofollow("extract").map_err(io)?;
+                extract
+                    .entries()
+                    .map_err(io)?
+                    .next()
+                    .transpose()
+                    .map_err(io)?
+                    .is_none()
+            }
+            _ => false,
+        };
+        if !valid {
+            return Err(InstallError::Recovery(format!(
+                "staging entry {name:?} changed or is not owned; refusing cleanup"
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl Installer {
     pub fn new(components: &Path) -> Result<Self, InstallError> {
-        if !components.exists() {
-            fs::create_dir_all(components).map_err(io)?;
-        }
-        if !regular_dir(components) {
-            return Err(InstallError::Invalid(
-                "Components must be a directory, not a symlink".into(),
-            ));
-        }
-        Ok(Self {
-            components: components.to_path_buf(),
-        })
+        let directory = crate::safe_fs::open_or_create_directory(components).map_err(io)?;
+        Ok(Self { directory })
     }
 
     fn lock(&self) -> Result<File, InstallError> {
-        let path = self.components.join(".dependencies-cli.lock");
-        if fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.file_type().is_file()) {
-            return Err(InstallError::Invalid(
-                "installation lock is not a regular file".into(),
-            ));
-        }
-        let file = crate::safe_fs::open_lock(&path).map_err(io)?;
+        let file =
+            crate::safe_fs::open_lock_at(&self.directory, Path::new(".dependencies-cli.lock"))
+                .map_err(io)?;
         file.lock_exclusive().map_err(io)?;
         Ok(file)
     }
@@ -168,11 +202,11 @@ impl Installer {
     }
 
     fn recover_locked(&self) -> Result<(), InstallError> {
-        let journal_path = self.components.join(JOURNAL);
-        let Some(_) = file_digest(&journal_path)? else {
+        let Some(_) = file_digest(&self.directory, JOURNAL)? else {
             return Ok(());
         };
-        let file = crate::safe_fs::open_regular(&journal_path).map_err(io)?;
+        let file =
+            crate::safe_fs::open_regular_at(&self.directory, Path::new(JOURNAL)).map_err(io)?;
         let mut bytes = Vec::new();
         file.take(64 * 1024 + 1)
             .read_to_end(&mut bytes)
@@ -188,7 +222,8 @@ impl Installer {
                 .stage
                 .strip_prefix(STAGE_PREFIX)
                 .is_none_or(|suffix| {
-                    suffix.len() != 6 || !suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                    !matches!(suffix.len(), 6 | 24)
+                        || !suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
                 })
             || !valid_digest(&journal.new_tree)
             || !valid_digest(&journal.new_receipt)
@@ -203,28 +238,51 @@ impl Installer {
         {
             return Err(InstallError::Recovery("invalid journal paths".into()));
         }
-        let stage = self.components.join(&journal.stage);
-        if !regular_dir(&stage) {
-            return Err(InstallError::Recovery(
-                "staging directory is missing or unsafe".into(),
-            ));
-        }
-        let target = self.components.join(&journal.target);
-        let old = stage.join("old");
-        let new = stage.join("new");
-        let receipt_hash = file_digest(&self.components.join(RECEIPT))?;
+        let stage = match self.directory.open_dir_nofollow(&journal.stage) {
+            Ok(stage) => stage,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let receipt = file_digest(&self.directory, RECEIPT)?;
+                let target = if present(&self.directory, &journal.target)? {
+                    Some(tree(&self.directory, &journal.target)?)
+                } else {
+                    None
+                };
+                let committed = !journal.no_receipt
+                    && receipt.as_deref() == Some(journal.new_receipt.as_str())
+                    && target.as_deref() == Some(journal.new_tree.as_str());
+                let rolled_back = receipt == journal.old_receipt && target == journal.old_tree;
+                if committed || rolled_back {
+                    self.directory.remove_file(JOURNAL).map_err(io)?;
+                    return Ok(());
+                }
+                return Err(InstallError::Recovery(
+                    "staging directory is missing and transaction outcome is ambiguous".into(),
+                ));
+            }
+            Err(error) => {
+                return Err(InstallError::Recovery(format!(
+                    "staging directory is unsafe: {error}"
+                )))
+            }
+        };
+        let receipt_hash = file_digest(&self.directory, RECEIPT)?;
+        let backup_receipt = if journal.receipt_transaction {
+            file_digest(&stage, "old-receipt")?
+        } else {
+            None
+        };
         let committed = if journal.no_receipt {
             if receipt_hash != journal.old_receipt {
                 return Err(InstallError::Recovery(
                     "receipt changed while the transaction was in progress".into(),
                 ));
             }
-            match fs::symlink_metadata(stage.join("committed")) {
+            match stage.symlink_metadata("committed") {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
                 Err(error) => return Err(io(error)),
                 Ok(metadata) if metadata.file_type().is_file() && metadata.len() == 64 => {
                     let mut marker = String::new();
-                    crate::safe_fs::open_regular(&stage.join("committed"))
+                    crate::safe_fs::open_regular_at(&stage, Path::new("committed"))
                         .map_err(io)?
                         .take(65)
                         .read_to_string(&mut marker)
@@ -246,58 +304,91 @@ impl Installer {
             receipt_hash.as_deref() == Some(journal.new_receipt.as_str())
         };
         if committed {
-            if !regular_dir(&target) || tree(&target)? != journal.new_tree {
+            validate_stage_cleanup(&stage, &journal)?;
+            if tree(&self.directory, &journal.target)? != journal.new_tree {
                 return Err(InstallError::Recovery(
                     "receipt committed but component has changed; backup preserved".into(),
                 ));
             }
-            if present(&old)? {
-                if !regular_dir(&old) || Some(tree(&old)?) != journal.old_tree {
-                    return Err(InstallError::Recovery(
-                        "backup changed; refusing to remove it".into(),
-                    ));
-                }
-                fs::remove_dir_all(&old).map_err(io)?;
+            let old_present = present(&stage, "old")?;
+            if old_present && Some(tree(&stage, "old")?) != journal.old_tree {
+                return Err(InstallError::Recovery(
+                    "backup changed; refusing to remove it".into(),
+                ));
             }
-            fs::remove_file(journal_path).map_err(io)?;
-            fs::remove_dir_all(&stage).map_err(io)?;
+            if backup_receipt.is_some() && backup_receipt != journal.old_receipt {
+                return Err(InstallError::Recovery(
+                    "receipt backup changed; refusing to remove it".into(),
+                ));
+            }
+            if old_present {
+                stage
+                    .open_dir_nofollow("old")
+                    .map_err(io)?
+                    .remove_open_dir_all()
+                    .map_err(io)?;
+            }
+            if backup_receipt.is_some() {
+                stage.remove_file("old-receipt").map_err(io)?;
+            }
+            stage.remove_open_dir_all().map_err(io)?;
+            self.directory.remove_file(JOURNAL).map_err(io)?;
             return Ok(());
         }
-        if receipt_hash != journal.old_receipt {
+        if journal.receipt_transaction && backup_receipt.is_some() {
+            if backup_receipt != journal.old_receipt || receipt_hash.is_some() {
+                return Err(InstallError::Recovery(
+                    "receipt or its backup changed during the transaction".into(),
+                ));
+            }
+            crate::safe_fs::rename_noreplace(&stage, "old-receipt", &self.directory, RECEIPT)
+                .map_err(io)?;
+        } else if receipt_hash != journal.old_receipt {
             return Err(InstallError::Recovery(
                 "receipt changed while the transaction was in progress".into(),
             ));
         }
-        if present(&old)? {
-            if !regular_dir(&old) {
-                return Err(InstallError::Recovery("backup is not a directory".into()));
+        if present(&stage, "old")? {
+            if Some(tree(&stage, "old")?) != journal.old_tree {
+                return Err(InstallError::Recovery(
+                    "backup changed; refusing to restore it".into(),
+                ));
             }
-            if present(&target)? {
-                if !regular_dir(&target) || tree(&target)? != journal.new_tree || present(&new)? {
+            if present(&self.directory, &journal.target)? {
+                if tree(&self.directory, &journal.target)? != journal.new_tree
+                    || present(&stage, "new")?
+                {
                     return Err(InstallError::Recovery(
                         "installed target changed; backup preserved".into(),
                     ));
                 }
-                rename_noreplace(&target, &new).map_err(io)?;
+                crate::safe_fs::rename_noreplace(&self.directory, &journal.target, &stage, "new")
+                    .map_err(io)?;
             }
-            rename_noreplace(&old, &target).map_err(io)?;
+            crate::safe_fs::rename_noreplace(&stage, "old", &self.directory, &journal.target)
+                .map_err(io)?;
         } else if journal.old_tree.is_some() {
-            if !regular_dir(&target) || Some(tree(&target)?) != journal.old_tree || !present(&new)?
+            if Some(tree(&self.directory, &journal.target)?) != journal.old_tree
+                || !present(&stage, "new")?
             {
                 return Err(InstallError::Recovery(
                     "original target cannot be located safely".into(),
                 ));
             }
-        } else if present(&target)? {
-            if !regular_dir(&target) || tree(&target)? != journal.new_tree || present(&new)? {
+        } else if present(&self.directory, &journal.target)? {
+            if tree(&self.directory, &journal.target)? != journal.new_tree
+                || present(&stage, "new")?
+            {
                 return Err(InstallError::Recovery(
                     "new target changed; refusing to remove it".into(),
                 ));
             }
-            rename_noreplace(&target, &new).map_err(io)?;
+            crate::safe_fs::rename_noreplace(&self.directory, &journal.target, &stage, "new")
+                .map_err(io)?;
         }
-        fs::remove_file(journal_path).map_err(io)?;
-        fs::remove_dir_all(&stage).map_err(io)?;
+        validate_stage_cleanup(&stage, &journal)?;
+        stage.remove_open_dir_all().map_err(io)?;
+        self.directory.remove_file(JOURNAL).map_err(io)?;
         Ok(())
     }
 
@@ -355,10 +446,9 @@ impl Installer {
                 "archive size or SHA-256 mismatch".into(),
             ));
         }
-        let receipt_path = self.components.join(RECEIPT);
-        let old_receipt = file_digest(&receipt_path)?;
+        let old_receipt = file_digest(&self.directory, RECEIPT)?;
         if old_receipt.is_some() {
-            receipt = Receipt::load(&receipt_path)
+            receipt = Receipt::load_at(&self.directory, RECEIPT)
                 .map_err(|error| InstallError::Invalid(error.to_string()))?;
         }
         if receipt.components.iter().any(|(other, entry)| {
@@ -368,8 +458,7 @@ impl Installer {
                 "another managed component owns this target".into(),
             ));
         }
-        let target = self.components.join(target_name);
-        let old_tree = match fs::symlink_metadata(&target) {
+        let old_tree = match self.directory.symlink_metadata(target_name) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(io(error)),
             Ok(metadata) if !metadata.file_type().is_dir() => {
@@ -378,7 +467,7 @@ impl Installer {
                 ))
             }
             Ok(_) => {
-                let digest = tree(&target)?;
+                let digest = tree(&self.directory, target_name)?;
                 let owned = receipt.components.get(name).is_some_and(|entry| {
                     entry.installedPath == target_name
                         && entry.installedTreeSha256 == digest
@@ -393,31 +482,54 @@ impl Installer {
                 Some(digest)
             }
         };
-        let stage = tempfile::Builder::new()
-            .prefix(STAGE_PREFIX)
-            .tempdir_in(&self.components)
-            .map_err(io)?;
-        let archive_path = stage.path().join("archive.zip");
-        fs::write(&archive_path, archive).map_err(io)?;
-        let root = safe_extract(&archive_path, &stage.path().join("extract"))
-            .map_err(|error| InstallError::Invalid(error.to_string()))?;
-        let new_tree = tree(&root)?;
-        fs::rename(&root, stage.path().join("new")).map_err(io)?;
-        component.installedPath = target_name.into();
-        component.installedTreeSha256 = new_tree.clone();
-        receipt.components.insert(name.into(), component);
-        receipt
-            .validate()
-            .map_err(|error| InstallError::Invalid(error.to_string()))?;
-        let receipt_bytes = serde_json::to_vec_pretty(&receipt)
-            .map_err(|error| InstallError::Invalid(error.to_string()))?;
-        let new_receipt = sha256(&receipt_bytes);
-        let stage_name = stage
-            .path()
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| InstallError::Invalid("invalid staging name".into()))?
-            .to_string();
+        let (stage_name, stage) =
+            crate::safe_fs::create_random_directory(&self.directory, STAGE_PREFIX).map_err(io)?;
+        let preparation = (|| {
+            stage.create_dir("extract").map_err(io)?;
+            let extract = stage.open_dir_nofollow("extract").map_err(io)?;
+            let nested = safe_extract_bytes(archive, &extract)
+                .map_err(|error| InstallError::Invalid(error.to_string()))?;
+            let root = match &nested {
+                Some(name) => extract.open_dir_nofollow(name).map_err(io)?,
+                None => extract.try_clone().map_err(io)?,
+            };
+            let new_tree = tree_sha256_dir(&root).map_err(InstallError::Invalid)?;
+            drop(root);
+            match nested {
+                Some(name) => {
+                    crate::safe_fs::rename_noreplace(&extract, &name, &stage, "new").map_err(io)?;
+                    drop(extract);
+                    stage.remove_dir("extract").map_err(io)?;
+                }
+                None => {
+                    drop(extract);
+                    crate::safe_fs::rename_noreplace(&stage, "extract", &stage, "new")
+                        .map_err(io)?;
+                }
+            }
+            component.installedPath = target_name.into();
+            component.installedTreeSha256 = new_tree.clone();
+            receipt.components.insert(name.into(), component);
+            receipt
+                .validate()
+                .map_err(|error| InstallError::Invalid(error.to_string()))?;
+            let receipt_bytes = serde_json::to_vec_pretty(&receipt)
+                .map_err(|error| InstallError::Invalid(error.to_string()))?;
+            if receipt_bytes.len() > 16 * 1024 * 1024 {
+                return Err(InstallError::Invalid("receipt exceeds size limit".into()));
+            }
+            if write_receipt {
+                write_new(&stage, "receipt.new", &receipt_bytes)?;
+            }
+            Ok((new_tree, sha256(&receipt_bytes)))
+        })();
+        let (new_tree, new_receipt) = match preparation {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                stage.remove_open_dir_all().map_err(io)?;
+                return Err(error);
+            }
+        };
         let journal = Journal {
             schema_version: 1,
             stage: stage_name,
@@ -427,54 +539,73 @@ impl Installer {
             old_receipt,
             new_receipt,
             no_receipt: !write_receipt,
+            receipt_transaction: write_receipt,
         };
-        let journal_path = self.components.join(JOURNAL);
-        let mut file = tempfile::NamedTempFile::new_in(&self.components).map_err(io)?;
-        serde_json::to_writer(&mut file, &journal)
-            .map_err(|error| InstallError::Io(error.to_string()))?;
-        file.flush()
-            .and_then(|_| file.as_file_mut().sync_all())
-            .map_err(io)?;
-        let stage_path = stage.keep();
-        if let Err(error) = file.persist_noclobber(&journal_path) {
-            fs::remove_dir_all(&stage_path).map_err(io)?;
-            return Err(InstallError::Io(error.error.to_string()));
+        let journal_bytes =
+            serde_json::to_vec(&journal).map_err(|error| InstallError::Io(error.to_string()))?;
+        if let Err(error) = publish_file(&self.directory, JOURNAL, &journal_bytes) {
+            if !present(&self.directory, JOURNAL)? {
+                stage.remove_open_dir_all().map_err(io)?;
+            }
+            return Err(error);
         }
         let operation = (|| {
-            if file_digest(&receipt_path)? != journal.old_receipt {
+            if file_digest(&self.directory, RECEIPT)? != journal.old_receipt {
                 return Err(InstallError::Conflict(
                     "receipt changed during installation".into(),
                 ));
             }
             if journal.old_tree.is_some() {
-                rename_noreplace(&target, &stage_path.join("old")).map_err(io)?;
-                if Some(tree(&stage_path.join("old"))?) != journal.old_tree {
+                crate::safe_fs::rename_noreplace(&self.directory, target_name, &stage, "old")
+                    .map_err(io)?;
+                if Some(tree(&stage, "old")?) != journal.old_tree {
                     return Err(InstallError::Conflict(
                         "target changed during installation".into(),
                     ));
                 }
             }
-            rename_noreplace(&stage_path.join("new"), &target).map_err(io)?;
-            if file_digest(&receipt_path)? != journal.old_receipt {
+            crate::safe_fs::rename_noreplace(&stage, "new", &self.directory, target_name)
+                .map_err(io)?;
+            if tree(&self.directory, target_name)? != journal.new_tree {
+                return Err(InstallError::Conflict(
+                    "staged component changed during installation".into(),
+                ));
+            }
+            if file_digest(&self.directory, RECEIPT)? != journal.old_receipt {
                 return Err(InstallError::Conflict(
                     "receipt changed during installation".into(),
                 ));
             }
             if write_receipt {
-                Receipt::write_atomic(&receipt_path, &receipt)
-                    .map_err(|error| InstallError::Io(error.to_string()))?;
-            } else {
-                let mut marker = tempfile::NamedTempFile::new_in(&stage_path).map_err(io)?;
-                marker
-                    .write_all(journal.new_tree.as_bytes())
-                    .and_then(|_| marker.as_file_mut().sync_all())
+                if file_digest(&stage, "receipt.new")?.as_deref()
+                    != Some(journal.new_receipt.as_str())
+                {
+                    return Err(InstallError::Conflict(
+                        "staged receipt changed during installation".into(),
+                    ));
+                }
+                if journal.old_receipt.is_some() {
+                    crate::safe_fs::rename_noreplace(
+                        &self.directory,
+                        RECEIPT,
+                        &stage,
+                        "old-receipt",
+                    )
                     .map_err(io)?;
-                marker
-                    .persist_noclobber(stage_path.join("committed"))
-                    .map_err(|error| io(error.error))?;
+                    if file_digest(&stage, "old-receipt")? != journal.old_receipt {
+                        return Err(InstallError::Conflict(
+                            "receipt changed during installation".into(),
+                        ));
+                    }
+                }
+                crate::safe_fs::rename_noreplace(&stage, "receipt.new", &self.directory, RECEIPT)
+                    .map_err(io)?;
+            } else {
+                publish_file(&stage, "committed", journal.new_tree.as_bytes())?;
             }
             Ok(())
         })();
+        drop(stage);
         let recovery = self.recover_locked();
         match (operation, recovery) {
             (Ok(()), Ok(())) => Ok(()),
@@ -489,6 +620,22 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::collections::BTreeMap;
+    use std::fs;
+
+    fn tree(path: &Path) -> Result<String, InstallError> {
+        crate::receipt::tree_sha256(path).map_err(InstallError::Invalid)
+    }
+
+    fn rename_noreplace(source: &Path, target: &Path) -> std::io::Result<()> {
+        let source_dir = crate::safe_fs::open_directory(source.parent().unwrap())?;
+        let target_dir = crate::safe_fs::open_directory(target.parent().unwrap())?;
+        crate::safe_fs::rename_noreplace(
+            &source_dir,
+            source.file_name().unwrap().to_str().unwrap(),
+            &target_dir,
+            target.file_name().unwrap().to_str().unwrap(),
+        )
+    }
 
     fn archive(content: &[u8]) -> Vec<u8> {
         let mut buffer = std::io::Cursor::new(Vec::new());
@@ -560,6 +707,270 @@ mod tests {
         assert!(!temp.path().join(JOURNAL).exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn installation_stays_anchored_when_components_path_is_replaced() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("components");
+        let moved = temp.path().join("moved");
+        let decoy = temp.path().join("decoy");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&decoy).unwrap();
+        fs::write(decoy.join("sentinel"), b"keep").unwrap();
+        let installer = Installer::new(&root).unwrap();
+        let initial = archive(b"old");
+        installer
+            .install(
+                "c",
+                "c.4dbase",
+                &initial,
+                receipt(),
+                component(&initial),
+                false,
+            )
+            .unwrap();
+        fs::rename(&root, &moved).unwrap();
+        symlink(&decoy, &root).unwrap();
+        let data = archive(b"new");
+        installer
+            .install("c", "c.4dbase", &data, receipt(), component(&data), false)
+            .unwrap();
+        assert_eq!(fs::read(moved.join("c.4dbase/data")).unwrap(), b"new");
+        assert_eq!(fs::read(decoy.join("sentinel")).unwrap(), b"keep");
+        assert!(!decoy.join("c.4dbase").exists());
+        assert!(!decoy.join(RECEIPT).exists());
+    }
+
+    #[test]
+    fn recovery_restores_component_and_receipt_after_receipt_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let installer = Installer::new(temp.path()).unwrap();
+        let target = temp.path().join("c.4dbase");
+        let stage = temp.path().join(format!("{STAGE_PREFIX}test00"));
+        fs::create_dir(&stage).unwrap();
+        fs::create_dir(stage.join("old")).unwrap();
+        fs::write(stage.join("old/data"), b"old").unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("data"), b"new").unwrap();
+        fs::write(stage.join("old-receipt"), b"old receipt").unwrap();
+        fs::write(stage.join("receipt.new"), b"new receipt").unwrap();
+        let journal = Journal {
+            schema_version: 1,
+            stage: stage.file_name().unwrap().to_str().unwrap().into(),
+            target: "c.4dbase".into(),
+            old_tree: Some(tree(&stage.join("old")).unwrap()),
+            new_tree: tree(&target).unwrap(),
+            old_receipt: Some(sha256(b"old receipt")),
+            new_receipt: sha256(b"new receipt"),
+            no_receipt: false,
+            receipt_transaction: true,
+        };
+        fs::write(
+            temp.path().join(JOURNAL),
+            serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+        installer.recover().unwrap();
+        assert_eq!(fs::read(target.join("data")).unwrap(), b"old");
+        assert_eq!(fs::read(temp.path().join(RECEIPT)).unwrap(), b"old receipt");
+        assert!(!stage.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_stays_anchored_when_components_path_is_replaced() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("components");
+        let moved = temp.path().join("moved");
+        let decoy = temp.path().join("decoy");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&decoy).unwrap();
+        fs::write(decoy.join("sentinel"), b"keep").unwrap();
+        let stage = root.join(format!("{STAGE_PREFIX}test00"));
+        fs::create_dir(&stage).unwrap();
+        fs::create_dir(stage.join("old")).unwrap();
+        fs::write(stage.join("old/data"), b"old").unwrap();
+        fs::create_dir(root.join("c.4dbase")).unwrap();
+        fs::write(root.join("c.4dbase/data"), b"new").unwrap();
+        let journal = Journal {
+            schema_version: 1,
+            stage: stage.file_name().unwrap().to_str().unwrap().into(),
+            target: "c.4dbase".into(),
+            old_tree: Some(tree(&stage.join("old")).unwrap()),
+            new_tree: tree(&root.join("c.4dbase")).unwrap(),
+            old_receipt: None,
+            new_receipt: "1".repeat(64),
+            no_receipt: false,
+            receipt_transaction: false,
+        };
+        fs::write(root.join(JOURNAL), serde_json::to_vec(&journal).unwrap()).unwrap();
+        let installer = Installer::new(&root).unwrap();
+        fs::rename(&root, &moved).unwrap();
+        symlink(&decoy, &root).unwrap();
+        installer.recover().unwrap();
+        assert_eq!(fs::read(moved.join("c.4dbase/data")).unwrap(), b"old");
+        assert_eq!(fs::read(decoy.join("sentinel")).unwrap(), b"keep");
+        assert!(!decoy.join("c.4dbase").exists());
+    }
+
+    #[test]
+    fn recovery_preserves_component_backup_if_receipt_backup_was_changed() {
+        let temp = tempfile::tempdir().unwrap();
+        let installer = Installer::new(temp.path()).unwrap();
+        let target = temp.path().join("c.4dbase");
+        let stage = temp.path().join(format!("{STAGE_PREFIX}test00"));
+        fs::create_dir(&stage).unwrap();
+        fs::create_dir(stage.join("old")).unwrap();
+        fs::write(stage.join("old/data"), b"old").unwrap();
+        fs::write(stage.join("old-receipt"), b"modified backup").unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("data"), b"new").unwrap();
+        fs::write(temp.path().join(RECEIPT), b"new receipt").unwrap();
+        let journal = Journal {
+            schema_version: 1,
+            stage: stage.file_name().unwrap().to_str().unwrap().into(),
+            target: "c.4dbase".into(),
+            old_tree: Some(tree(&stage.join("old")).unwrap()),
+            new_tree: tree(&target).unwrap(),
+            old_receipt: Some(sha256(b"old receipt")),
+            new_receipt: sha256(b"new receipt"),
+            no_receipt: false,
+            receipt_transaction: true,
+        };
+        fs::write(
+            temp.path().join(JOURNAL),
+            serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+        assert!(installer.recover().is_err());
+        assert_eq!(fs::read(stage.join("old/data")).unwrap(), b"old");
+        assert_eq!(
+            fs::read(stage.join("old-receipt")).unwrap(),
+            b"modified backup"
+        );
+    }
+
+    #[test]
+    fn recovery_preserves_unrecognized_staging_files_and_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let installer = Installer::new(temp.path()).unwrap();
+        let target = temp.path().join("c.4dbase");
+        let stage = temp.path().join(format!("{STAGE_PREFIX}test00"));
+        fs::create_dir(&stage).unwrap();
+        fs::create_dir(stage.join("old")).unwrap();
+        fs::write(stage.join("old/data"), b"old").unwrap();
+        fs::write(stage.join("unrelated-user-file"), b"keep").unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("data"), b"new").unwrap();
+        fs::write(temp.path().join(RECEIPT), b"new receipt").unwrap();
+        let journal = Journal {
+            schema_version: 1,
+            stage: stage.file_name().unwrap().to_str().unwrap().into(),
+            target: "c.4dbase".into(),
+            old_tree: Some(tree(&stage.join("old")).unwrap()),
+            new_tree: tree(&target).unwrap(),
+            old_receipt: None,
+            new_receipt: sha256(b"new receipt"),
+            no_receipt: false,
+            receipt_transaction: true,
+        };
+        fs::write(
+            temp.path().join(JOURNAL),
+            serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+        assert!(installer.recover().is_err());
+        assert_eq!(
+            fs::read(stage.join("unrelated-user-file")).unwrap(),
+            b"keep"
+        );
+        assert_eq!(fs::read(stage.join("old/data")).unwrap(), b"old");
+        assert!(temp.path().join(JOURNAL).exists());
+    }
+
+    #[test]
+    fn recovery_preserves_both_receipts_if_external_writer_replaces_receipt() {
+        let temp = tempfile::tempdir().unwrap();
+        let installer = Installer::new(temp.path()).unwrap();
+        let target = temp.path().join("c.4dbase");
+        let stage = temp.path().join(format!("{STAGE_PREFIX}test00"));
+        fs::create_dir(&stage).unwrap();
+        fs::create_dir(stage.join("old")).unwrap();
+        fs::write(stage.join("old/data"), b"old").unwrap();
+        fs::write(stage.join("old-receipt"), b"old receipt").unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("data"), b"new").unwrap();
+        fs::write(temp.path().join(RECEIPT), b"external receipt").unwrap();
+        let journal = Journal {
+            schema_version: 1,
+            stage: stage.file_name().unwrap().to_str().unwrap().into(),
+            target: "c.4dbase".into(),
+            old_tree: Some(tree(&stage.join("old")).unwrap()),
+            new_tree: tree(&target).unwrap(),
+            old_receipt: Some(sha256(b"old receipt")),
+            new_receipt: sha256(b"new receipt"),
+            no_receipt: false,
+            receipt_transaction: true,
+        };
+        fs::write(
+            temp.path().join(JOURNAL),
+            serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+        assert!(installer.recover().is_err());
+        assert_eq!(fs::read(stage.join("old-receipt")).unwrap(), b"old receipt");
+        assert_eq!(
+            fs::read(temp.path().join(RECEIPT)).unwrap(),
+            b"external receipt"
+        );
+        assert_eq!(fs::read(stage.join("old/data")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn recovery_finishes_if_stage_was_removed_before_journal() {
+        for committed in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let installer = Installer::new(temp.path()).unwrap();
+            let target = temp.path().join("c.4dbase");
+            fs::create_dir(&target).unwrap();
+            fs::write(target.join("data"), if committed { b"new" } else { b"old" }).unwrap();
+            let actual = tree(&target).unwrap();
+            let journal = Journal {
+                schema_version: 1,
+                stage: format!("{STAGE_PREFIX}test00"),
+                target: "c.4dbase".into(),
+                old_tree: Some(if committed {
+                    "a".repeat(64)
+                } else {
+                    actual.clone()
+                }),
+                new_tree: if committed { actual } else { "b".repeat(64) },
+                old_receipt: Some(sha256(b"old receipt")),
+                new_receipt: sha256(b"new receipt"),
+                no_receipt: false,
+                receipt_transaction: true,
+            };
+            fs::write(
+                temp.path().join(RECEIPT),
+                if committed {
+                    b"new receipt"
+                } else {
+                    b"old receipt"
+                },
+            )
+            .unwrap();
+            fs::write(
+                temp.path().join(JOURNAL),
+                serde_json::to_vec(&journal).unwrap(),
+            )
+            .unwrap();
+            installer.recover().unwrap();
+            assert!(!temp.path().join(JOURNAL).exists());
+        }
+    }
+
     #[test]
     fn unmanaged_and_modified_components_need_force() {
         let temp = tempfile::tempdir().unwrap();
@@ -624,6 +1035,7 @@ mod tests {
             old_receipt: None,
             new_receipt: "1".repeat(64),
             no_receipt: false,
+            receipt_transaction: false,
         };
         fs::write(
             temp.path().join(JOURNAL),
@@ -656,6 +1068,7 @@ mod tests {
             old_receipt: None,
             new_receipt: "2".repeat(64),
             no_receipt: false,
+            receipt_transaction: false,
         };
         fs::write(
             temp.path().join(JOURNAL),
@@ -691,6 +1104,7 @@ mod tests {
             old_receipt: None,
             new_receipt: sha256(b"committed receipt bytes"),
             no_receipt: false,
+            receipt_transaction: false,
         };
         fs::write(
             temp.path().join(JOURNAL),
@@ -721,6 +1135,7 @@ mod tests {
             old_receipt: Some("2".repeat(64)),
             new_receipt: "3".repeat(64),
             no_receipt: false,
+            receipt_transaction: false,
         };
         fs::write(
             temp.path().join(JOURNAL),
@@ -759,6 +1174,7 @@ mod tests {
                 old_receipt: None,
                 new_receipt: "1".repeat(64),
                 no_receipt: true,
+                receipt_transaction: false,
             };
             fs::write(
                 temp.path().join(JOURNAL),

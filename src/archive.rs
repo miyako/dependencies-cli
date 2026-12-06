@@ -1,7 +1,10 @@
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::fs::Dir;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+#[cfg(any(unix, test))]
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use zip::ZipArchive;
@@ -135,6 +138,65 @@ fn validate_entry_ranges(
     Ok(())
 }
 
+fn ensure_directories(root: &Dir, parts: &[&str]) -> Result<Dir, ArchiveError> {
+    let mut directory = root
+        .try_clone()
+        .map_err(|error| ArchiveError::Io(error.to_string()))?;
+    for part in parts {
+        let next = match directory.open_dir_nofollow(part) {
+            Ok(next) => next,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match directory.create_dir(part) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(ArchiveError::Io(error.to_string())),
+                }
+                directory
+                    .open_dir_nofollow(part)
+                    .map_err(|error| ArchiveError::Io(error.to_string()))?
+            }
+            Err(error) => return Err(ArchiveError::Io(error.to_string())),
+        };
+        directory = next;
+    }
+    Ok(directory)
+}
+
+fn package_form_dir(root: &Dir) -> Result<bool, ArchiveError> {
+    fn contains(dir: &Dir, extension: &str) -> Result<bool, ArchiveError> {
+        for entry in dir
+            .entries()
+            .map_err(|error| ArchiveError::Io(error.to_string()))?
+        {
+            let entry = entry.map_err(|error| ArchiveError::Io(error.to_string()))?;
+            if entry
+                .file_type()
+                .map_err(|error| ArchiveError::Io(error.to_string()))?
+                .is_file()
+                && Path::new(&entry.file_name())
+                    .extension()
+                    .and_then(|value| value.to_str())
+                    .is_some_and(|value| value.eq_ignore_ascii_case(extension))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    if contains(root, "4dz")? {
+        return Ok(true);
+    }
+    for (name, extension) in [("Project", "4dproject"), ("Contents", "4dz")] {
+        match root.open_dir_nofollow(name) {
+            Ok(dir) if contains(&dir, extension)? => return Ok(true),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(ArchiveError::Io(error.to_string())),
+        }
+    }
+    Ok(false)
+}
+
 pub fn safe_extract(archive: &Path, dest: &Path) -> Result<PathBuf, ArchiveError> {
     let file =
         crate::safe_fs::open_regular(archive).map_err(|e| ArchiveError::Io(e.to_string()))?;
@@ -145,7 +207,42 @@ pub fn safe_extract(archive: &Path, dest: &Path) -> Result<PathBuf, ArchiveError
     if archive_size > MAX_ARCHIVE {
         return Err(ArchiveError::TooLarge);
     }
-    fs::create_dir(dest).map_err(|e| ArchiveError::Io(e.to_string()))?;
+    let parent_path = dest
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent_path =
+        std::fs::canonicalize(parent_path).map_err(|error| ArchiveError::Io(error.to_string()))?;
+    let parent = crate::safe_fs::open_directory(&parent_path)
+        .map_err(|error| ArchiveError::Io(error.to_string()))?;
+    let name = dest
+        .file_name()
+        .ok_or_else(|| ArchiveError::Io("invalid extraction destination".into()))?;
+    parent
+        .create_dir(name)
+        .map_err(|error| ArchiveError::Io(error.to_string()))?;
+    let directory = parent
+        .open_dir_nofollow(name)
+        .map_err(|error| ArchiveError::Io(error.to_string()))?;
+    let nested = extract_into(file, archive_size, &directory)?;
+    Ok(nested.map_or_else(|| dest.to_path_buf(), |name| dest.join(name)))
+}
+
+pub(crate) fn safe_extract_bytes(
+    archive: &[u8],
+    dest: &Dir,
+) -> Result<Option<String>, ArchiveError> {
+    if archive.len() as u64 > MAX_ARCHIVE {
+        return Err(ArchiveError::TooLarge);
+    }
+    extract_into(std::io::Cursor::new(archive), archive.len() as u64, dest)
+}
+
+fn extract_into<R: Read + Seek>(
+    file: R,
+    archive_size: u64,
+    dest: &Dir,
+) -> Result<Option<String>, ArchiveError> {
     let mut zip = ZipArchive::new(file).map_err(|e| ArchiveError::Malformed(e.to_string()))?;
     if zip.len() > MAX_ENTRIES {
         return Err(ArchiveError::TooLarge);
@@ -226,7 +323,7 @@ pub fn safe_extract(archive: &Path, dest: &Path) -> Result<PathBuf, ArchiveError
             continue;
         }
         if is_dir {
-            fs::create_dir_all(dest.join(&name)).map_err(|e| ArchiveError::Io(e.to_string()))?;
+            ensure_directories(dest, &parts)?;
             continue;
         }
         if entry.size() > MAX_EXTRACTED.saturating_sub(extracted) {
@@ -241,14 +338,14 @@ pub fn safe_extract(archive: &Path, dest: &Path) -> Result<PathBuf, ArchiveError
                 "{name}: compression ratio exceeds limit"
             )));
         }
-        let target = dest.join(&name);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|e| ArchiveError::Io(e.to_string()))?;
-        }
-        let mut output = fs::OpenOptions::new()
+        let parent = ensure_directories(dest, &parts[..parts.len() - 1])?;
+        let mut options = cap_std::fs::OpenOptions::new();
+        options
             .write(true)
             .create_new(true)
-            .open(&target)
+            .follow(FollowSymlinks::No);
+        let mut output = parent
+            .open_with(parts[parts.len() - 1], &options)
             .map_err(|e| ArchiveError::Io(e.to_string()))?;
         let mut buffer = [0; 65536];
         let mut entry_extracted = 0u64;
@@ -283,31 +380,52 @@ pub fn safe_extract(archive: &Path, dest: &Path) -> Result<PathBuf, ArchiveError
         #[cfg(unix)]
         if let Some(mode) = entry.unix_mode() {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&target, fs::Permissions::from_mode((mode & 0o777) | 0o600))
+            output
+                .set_permissions(cap_std::fs::Permissions::from_std(
+                    fs::Permissions::from_mode((mode & 0o777) | 0o600),
+                ))
                 .map_err(|e| ArchiveError::Io(e.to_string()))?;
         }
     }
-    let children: Vec<_> = fs::read_dir(dest)
+    let children: Vec<_> = dest
+        .entries()
         .map_err(|e| ArchiveError::Io(e.to_string()))?
-        .flatten()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| ArchiveError::Io(error.to_string()))?
+        .into_iter()
         .filter(|e| e.file_name() != "__MACOSX")
         .collect();
-    let root = if children.len() == 1
-        && children[0].path().is_dir()
+    let nested = if children.len() == 1
         && children[0]
-            .path()
+            .file_type()
+            .map_err(|e| ArchiveError::Io(e.to_string()))?
+            .is_dir()
+        && Path::new(&children[0].file_name())
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("4dbase"))
     {
-        children[0].path()
+        Some(
+            children[0]
+                .file_name()
+                .into_string()
+                .map_err(|_| ArchiveError::Unsafe("non-UTF-8 component name".into()))?,
+        )
     } else {
-        dest.to_path_buf()
+        None
     };
-    if !package_form(&root) {
+    let root = match &nested {
+        Some(name) => dest
+            .open_dir_nofollow(name)
+            .map_err(|error| ArchiveError::Io(error.to_string()))?,
+        None => dest
+            .try_clone()
+            .map_err(|error| ArchiveError::Io(error.to_string()))?,
+    };
+    if !package_form_dir(&root)? {
         return Err(ArchiveError::NotComponent);
     }
-    Ok(root)
+    Ok(nested)
 }
 
 #[cfg(test)]

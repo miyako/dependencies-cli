@@ -2,8 +2,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
+#[cfg(test)]
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::Path;
 use thiserror::Error;
 
@@ -53,12 +54,25 @@ impl Receipt {
     pub fn load(path: &Path) -> Result<Self, ReceiptError> {
         let file =
             crate::safe_fs::open_regular(path).map_err(|e| ReceiptError::Invalid(e.to_string()))?;
-        if file
+        let size = file
             .metadata()
             .map_err(|e| ReceiptError::Invalid(e.to_string()))?
-            .len()
-            > MAX_RECEIPT
-        {
+            .len();
+        Self::read_from(file, size)
+    }
+
+    pub(crate) fn load_at(directory: &cap_std::fs::Dir, name: &str) -> Result<Self, ReceiptError> {
+        let file = crate::safe_fs::open_regular_at(directory, Path::new(name))
+            .map_err(|error| ReceiptError::Invalid(error.to_string()))?;
+        let size = file
+            .metadata()
+            .map_err(|error| ReceiptError::Invalid(error.to_string()))?
+            .len();
+        Self::read_from(file, size)
+    }
+
+    fn read_from(file: impl Read, size: u64) -> Result<Self, ReceiptError> {
+        if size > MAX_RECEIPT {
             return Err(ReceiptError::Invalid("receipt exceeds size limit".into()));
         }
         let mut text = String::new();
@@ -102,32 +116,41 @@ impl Receipt {
     }
     pub fn write_atomic(path: &Path, receipt: &Receipt) -> Result<(), ReceiptError> {
         receipt.validate()?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| ReceiptError::Io(e.to_string()))?;
-        }
         let data =
             serde_json::to_vec_pretty(receipt).map_err(|e| ReceiptError::Invalid(e.to_string()))?;
         if data.len() as u64 > MAX_RECEIPT {
             return Err(ReceiptError::Invalid("receipt exceeds size limit".into()));
         }
-        let mut temp =
-            tempfile::NamedTempFile::new_in(path.parent().unwrap_or_else(|| Path::new(".")))
-                .map_err(|e| ReceiptError::Io(e.to_string()))?;
-        temp.write_all(&data)
-            .map_err(|e| ReceiptError::Io(e.to_string()))?;
-        temp.as_file_mut()
-            .sync_all()
-            .map_err(|e| ReceiptError::Io(e.to_string()))?;
-        temp.persist(path)
-            .map_err(|e| ReceiptError::Io(e.error.to_string()))?;
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let name = path
+            .file_name()
+            .ok_or_else(|| ReceiptError::Invalid("receipt has no file name".into()))?;
+        let parent = match std::fs::canonicalize(parent) {
+            Ok(path) => path,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => parent.to_path_buf(),
+            Err(error) => return Err(ReceiptError::Io(error.to_string())),
+        };
+        let directory = crate::safe_fs::open_or_create_directory(&parent)
+            .map_err(|error| ReceiptError::Io(error.to_string()))?;
+        crate::safe_fs::write_atomic_at(&directory, name, &data)
+            .map_err(|error| ReceiptError::Io(error.to_string()))?;
         Ok(())
     }
     pub fn verify(&self, components: &Path) -> Vec<String> {
+        use cap_fs_ext::DirExt;
         let mut failures = Vec::new();
-        if !fs::symlink_metadata(components).is_ok_and(|metadata| metadata.file_type().is_dir()) {
-            failures.push("Components directory is missing or is a symlink".into());
-            return failures;
-        }
+        let directory = match crate::safe_fs::open_directory(components) {
+            Ok(directory) => directory,
+            Err(error) => {
+                failures.push(format!(
+                    "Components directory is missing or unsafe: {error}"
+                ));
+                return failures;
+            }
+        };
         for (name, component) in &self.components {
             if !safe_component_name(&component.installedPath)
                 || component.installedBy != "dependencies-cli"
@@ -137,15 +160,16 @@ impl Receipt {
                 ));
                 continue;
             }
-            let path = components.join(&component.installedPath);
-            if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_dir()) {
-                failures.push(format!(
-                    "{name}: missing managed component {path}",
-                    path = path.display()
-                ));
-                continue;
-            }
-            match tree_sha256(&path) {
+            let child = match directory.open_dir_nofollow(&component.installedPath) {
+                Ok(child) => child,
+                Err(error) => {
+                    failures.push(format!(
+                        "{name}: missing or unsafe managed component: {error}"
+                    ));
+                    continue;
+                }
+            };
+            match tree_sha256_dir(&child) {
                 Ok(actual) if actual == component.installedTreeSha256 => {}
                 Ok(_) => failures.push(format!("{name}: managed component content changed")),
                 Err(error) => failures.push(format!("{name}: cannot verify component: {error}")),
@@ -165,34 +189,37 @@ fn valid_sha256(value: &str) -> bool {
 }
 
 pub fn tree_sha256(root: &Path) -> Result<String, String> {
-    fn walk(root: &Path, path: &Path, out: &mut Sha256) -> Result<(), String> {
-        let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-        if !metadata.file_type().is_dir() {
-            return Err("component directory must not be a symlink".into());
-        }
-        let mut entries: Vec<_> = fs::read_dir(path)
+    let dir = crate::safe_fs::open_directory(root).map_err(|e| e.to_string())?;
+    tree_sha256_dir(&dir)
+}
+
+pub(crate) fn tree_sha256_dir(root: &cap_std::fs::Dir) -> Result<String, String> {
+    use cap_fs_ext::DirExt;
+    fn walk(dir: &cap_std::fs::Dir, relative: &Path, out: &mut Sha256) -> Result<(), String> {
+        let mut entries: Vec<_> = dir
+            .entries()
             .map_err(|e| e.to_string())?
             .collect::<Result<_, _>>()
             .map_err(|e| e.to_string())?;
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
-            let entry_path = entry.path();
-            let rel = entry_path.strip_prefix(root).map_err(|e| e.to_string())?;
-            let rel = rel
+            let name = entry.file_name();
+            let entry_relative = relative.join(&name);
+            let rel = entry_relative
                 .to_str()
                 .ok_or("component path is not UTF-8")?
                 .replace('\\', "/");
-            let metadata = fs::symlink_metadata(&entry_path).map_err(|e| e.to_string())?;
-            let file_type = metadata.file_type();
+            let file_type = entry.file_type().map_err(|e| e.to_string())?;
             out.update((rel.len() as u64).to_be_bytes());
             out.update(rel.as_bytes());
             if file_type.is_dir() {
                 out.update(b"D");
-                walk(root, &entry_path, out)?;
+                let child = dir.open_dir_nofollow(&name).map_err(|e| e.to_string())?;
+                walk(&child, &entry_relative, out)?;
             } else if file_type.is_file() {
                 out.update(b"F");
-                let mut file =
-                    crate::safe_fs::open_regular(&entry_path).map_err(|e| e.to_string())?;
+                let mut file = crate::safe_fs::open_regular_at(dir, Path::new(&name))
+                    .map_err(|e| e.to_string())?;
                 let metadata = file.metadata().map_err(|e| e.to_string())?;
                 out.update(metadata.len().to_be_bytes());
                 let mut buffer = [0; 65536];
@@ -210,7 +237,7 @@ pub fn tree_sha256(root: &Path) -> Result<String, String> {
         Ok(())
     }
     let mut hasher = Sha256::new();
-    walk(root, root, &mut hasher)?;
+    walk(root, Path::new(""), &mut hasher)?;
     Ok(hex::encode(hasher.finalize()))
 }
 
@@ -320,5 +347,25 @@ mod tests {
         symlink(&receipt, &link).unwrap();
         assert!(Receipt::load(&link).is_err());
         assert!(Receipt::load(&receipt).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tree_hash_remains_anchored_when_root_path_is_replaced() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let original = temp.path().join("original");
+        let moved = temp.path().join("moved");
+        let decoy = temp.path().join("decoy");
+        fs::create_dir(&original).unwrap();
+        fs::create_dir(&decoy).unwrap();
+        fs::write(original.join("data"), b"original").unwrap();
+        fs::write(decoy.join("data"), b"decoy").unwrap();
+        let expected = tree_sha256(&original).unwrap();
+        let anchored = crate::safe_fs::open_directory(&original).unwrap();
+        fs::rename(&original, &moved).unwrap();
+        symlink(&decoy, &original).unwrap();
+        assert_eq!(tree_sha256_dir(&anchored).unwrap(), expected);
+        assert_ne!(tree_sha256(&decoy).unwrap(), expected);
     }
 }

@@ -10,7 +10,6 @@ use dependencies_cli::{
     resolver::runtime_anchor,
 };
 use serde_json::{json, Map, Value};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
@@ -61,19 +60,9 @@ struct Cli {
 
 fn save_report(report: &Value, path: Option<&Path>) -> Result<(), String> {
     let Some(path) = path else { return Ok(()) };
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
     let mut data = serde_json::to_vec_pretty(report).map_err(|error| error.to_string())?;
     data.push(b'\n');
-    file.write_all(&data)
-        .and_then(|_| file.as_file_mut().sync_all())
-        .map_err(|error| error.to_string())?;
-    file.persist(path)
-        .map_err(|error| error.error.to_string())?;
-    Ok(())
+    dependencies_cli::write_atomic_file(path, &data).map_err(|error| error.to_string())
 }
 
 fn is_dry_run(cli: &Cli) -> bool {

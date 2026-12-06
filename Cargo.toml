@@ -16,6 +16,9 @@ indexmap = { version = "2", features = ["serde"] }
 thiserror = "1"
 regex = "1"
 fs2 = "0.4"
+cap-std = "4"
+cap-fs-ext = "4"
+getrandom = "0.3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

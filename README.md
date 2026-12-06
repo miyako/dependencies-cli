@@ -3,8 +3,9 @@
 Work in progress: macOS installation has been exercised with tool4d; Windows,
 Linux, and full reference parity are not yet validated. Do not use this
 experimental tool to prepare production projects.
-Do not install into directories writable by untrusted processes: concurrent
-replacement of ancestor directories is not yet fully guarded.
+Installer, cache and report writes are anchored to open directory handles.
+Concurrent changes to managed content can require manual transaction recovery;
+do not treat a directory writable by untrusted processes as a security boundary.
 
 ## Commands
 
