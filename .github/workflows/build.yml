@@ -126,8 +126,8 @@ jobs:
         run: |
           lipo -create inputs/bin-macos-arm64/dependencies-cli inputs/bin-macos-x64/dependencies-cli -output dependencies-cli
           chmod +x dependencies-cli
-          lipo -verify_arch arm64 dependencies-cli
-          lipo -verify_arch x86_64 dependencies-cli
+          lipo dependencies-cli -verify_arch arm64
+          lipo dependencies-cli -verify_arch x86_64
           lipo -info dependencies-cli
           ./dependencies-cli --version
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
