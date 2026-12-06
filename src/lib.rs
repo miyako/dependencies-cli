@@ -1,5 +1,7 @@
 pub mod archive;
+pub mod cache;
 pub mod graph;
+pub mod installer;
 pub mod manifest;
 pub mod project;
 pub mod provider;

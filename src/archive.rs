@@ -60,6 +60,18 @@ pub fn package_form(root: &Path) -> bool {
                 })
             })
             .unwrap_or(false)
+        || root
+            .read_dir()
+            .map(|entries| {
+                entries.flatten().any(|entry| {
+                    entry
+                        .path()
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|s| s.eq_ignore_ascii_case("4dz"))
+                })
+            })
+            .unwrap_or(false)
         || root.join("Contents").is_dir()
             && root
                 .join("Contents")
@@ -179,6 +191,12 @@ pub fn safe_extract(archive: &Path, dest: &Path) -> Result<PathBuf, ArchiveError
         output
             .flush()
             .map_err(|e| ArchiveError::Io(e.to_string()))?;
+        #[cfg(unix)]
+        if let Some(mode) = entry.unix_mode() {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&target, fs::Permissions::from_mode((mode & 0o777) | 0o600))
+                .map_err(|e| ArchiveError::Io(e.to_string()))?;
+        }
     }
     let children: Vec<_> = fs::read_dir(dest)
         .map_err(|e| ArchiveError::Io(e.to_string()))?

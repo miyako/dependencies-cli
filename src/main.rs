@@ -1,8 +1,10 @@
 use clap::{Parser, Subcommand};
 use dependencies_cli::{
+    cache::Cache,
     graph,
     manifest::locate_project,
     project::{declarations, ProjectSource},
+    receipt::Receipt,
     resolver::runtime_anchor,
 };
 use serde_json::{json, Map, Value};
@@ -60,12 +62,127 @@ enum Command {
     },
 }
 
+fn cache_directory() -> Result<PathBuf, &'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|home| home.join("Library/Caches/dependencies-cli"))
+            .ok_or("HOME is not set")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .map(|cache| cache.join("dependencies-cli"))
+            .ok_or("LOCALAPPDATA is not set")
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if let Some(cache) = std::env::var_os("XDG_CACHE_HOME") {
+            let cache = PathBuf::from(cache);
+            if cache.is_absolute() {
+                return Ok(cache.join("dependencies-cli"));
+            }
+        }
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|home| home.join(".cache/dependencies-cli"))
+            .ok_or("HOME is not set")
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
+    if let Some(Command::CleanCache { dry_run, yes }) = &cli.command {
+        let root = cache_directory().unwrap_or_else(|error| {
+            eprintln!("{error}");
+            std::process::exit(2);
+        });
+        let report = match std::fs::symlink_metadata(&root) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                json!({"schemaVersion":1,"command":"clean-cache","removed":[],"dryRun":dry_run})
+            }
+            Err(error) => {
+                eprintln!("cache: {error}");
+                std::process::exit(1);
+            }
+            Ok(_) => Cache::open_existing(&root)
+                .and_then(|cache| cache.clean(*dry_run, *yes))
+                .unwrap_or_else(|error| {
+                    eprintln!("cache: {error}");
+                    std::process::exit(2);
+                }),
+        };
+        if cli.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).expect("serialise report")
+            );
+        } else {
+            println!(
+                "{} archive(s) {}",
+                report["removed"].as_array().map_or(0, Vec::len),
+                if *dry_run {
+                    "would be removed"
+                } else {
+                    "removed"
+                }
+            );
+        }
+        return;
+    }
+    if let Some(Command::Verify { project }) = &cli.command {
+        let project = project
+            .as_ref()
+            .or(cli.project.as_ref())
+            .unwrap_or_else(|| {
+                eprintln!("a project directory or .4DProject file is required");
+                std::process::exit(2);
+            });
+        let package = locate_project(project).unwrap_or_else(|error| {
+            eprintln!("{error}");
+            std::process::exit(2);
+        });
+        let components = cli
+            .components
+            .clone()
+            .unwrap_or_else(|| package.join("Components"));
+        let failures = if !std::fs::symlink_metadata(&components)
+            .is_ok_and(|metadata| metadata.file_type().is_dir())
+        {
+            vec!["Components directory is missing or is a symlink".into()]
+        } else {
+            match Receipt::load(&components.join(".dependencies-cli.json")) {
+                Ok(receipt) => receipt.verify(&components),
+                Err(error) => vec![format!("receipt: {error}")],
+            }
+        };
+        let complete = failures.is_empty();
+        let report = json!({"schemaVersion":1,"complete":complete,"command":"verify","package":package,
+            "componentsDirectory":components,"verificationFailures":failures});
+        if cli.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).expect("serialise report")
+            );
+        } else if complete {
+            println!("Managed components verified.");
+        } else {
+            for failure in report["verificationFailures"].as_array().expect("failures") {
+                eprintln!("{}", failure.as_str().unwrap_or("verification failed"));
+            }
+        }
+        if !complete {
+            std::process::exit(4);
+        }
+        return;
+    }
     let (project, resolve_graph, command) = match &cli.command {
         Some(Command::List { project, resolved }) => {
             (project.as_ref().or(cli.project.as_ref()), *resolved, "list")
         }
+
         Some(Command::Check { project }) => {
             (project.as_ref().or(cli.project.as_ref()), true, "check")
         }

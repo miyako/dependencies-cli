@@ -16,8 +16,15 @@ cases; none establishes overall compatibility.
 | Graph order, precedence, conflicts and cycles | `Manager.resolve_all`, `combined_release`, `disable`; C6/F/L/T/V/A/M/G/Y test families | In-memory core: `graph::tests::compatible_secondary_ranges_restart_and_follow_final_tag_children`, `conflicting_secondary_tags_keep_first_and_disable_declarers`, `direct_declaration_wins_and_cycles_terminate`; full case families and integration pending |
 | GitHub release selection, auth, pagination and nested manifests | `GitHub` and `Manager.materialise`; D/W test families | Provider unit tests cover pagination, URL encoding, child authentication, redirect credential stripping, and asset integrity; `project::tests::resolves_transitive_graph_and_rejects_missing_assets_without_downloads`; full D/W cases pending |
 | GitLab runtime gate, assets and non-recursion | `GitLab`, `Manager.gitlab_support`; GL/H/M/K tests | Provider unit tests cover runtime gate, latest/highest, nested groups, first link, no recursion and token scope; `project::tests::remote_local_paths_are_not_followed_and_gitlab_runtime_is_gated`; full GL/H/M/K cases pending |
-| Receipts, cache and safe installation | `archived`, `file_lock`, `safe_extract`; D/D5/D10/D11 test families | Receipt/cache/installer semantics incomplete; CLI operations disabled |
-| Components destination and naming | No equivalent installer in reference; specification §17.6 | Real tool4d test on macOS and Windows required; not yet performed |
+| Receipts, cache and safe installation | `archived`, `file_lock`, `safe_extract`; D/D5/D10/D11 test families | Content-addressed cache, receipt verification, per-component transaction and recovery tests exist; install integration and offline pins pending |
+| Components destination and naming | No equivalent installer in reference; specification §17.6 | macOS arm64 tool4d 21.0 build 21.100422 loaded five compiled reference Probe components, including transitive `4D SVG`, from dependency-key `.4dbase` directories in an isolated profile and `.4DProject` invocation; bare directory names loaded none, and repository-name `.4dbase` directories also loaded all. Windows and interpreted packages remain untested. |
+
+The macOS experiment used the official `21.x/21.0/latest/mac/tool4d_arm64.tar.xz`
+archive (SHA-256 `4a7ef4b26091bf77761956f9b939c83f441902ce77c25952e0eda18a36497b07`)
+and the reference Probe fixture. Components were populated from the reference
+fetcher's verified cache. tool4d exited successfully and its probe reported
+`hash`, `tcp`, `workers`, `4D Widgets`, and `4D SVG` as loaded; it also logged
+that the manifest dependencies could not be fetched in the isolated profile.
 
 The Components target differs from the reference cache. The specification's
 open questions about folder naming, runtime behavior, and 4D loading require

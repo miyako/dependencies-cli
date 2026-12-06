@@ -21,10 +21,11 @@ without downloading archives or writing project files. `list` without
 to `false`. Offline pins and metadata are not implemented, so offline checks
 report remote dependencies as incomplete.
 
-Other commands, including the default `install`, deliberately fail without
-changing project files. Transactional installation, offline caching, receipt
-verification, release workflows, full parity, and real tool4d compatibility
-are not complete. The archive, provider and receipt modules are experimental
+`verify` checks receipt-owned trees without networking, and `clean-cache`
+removes only marked, content-addressed cache entries. The default `install`
+still deliberately fails without changing project files. Installation
+integration, offline pins, release workflows, full parity, and cross-platform
+tool4d compatibility are not complete. The installer module is experimental
 and must not be used as a production installer.
 
 The graph core covers a subset of the reference's precedence, conflict and
