@@ -107,7 +107,8 @@ pub fn eligible_pins(
                 Some(Ok(_)) | Some(Err(CacheError::Integrity)) if offline => {
                     return Err(GraphError::fatal(format!(
                         "{name}: cached archive failed verification"
-                    )))
+                    ))
+                    .with_code("archive_integrity_failure"))
                 }
                 Some(Ok(_)) | Some(Err(CacheError::Integrity)) => {
                     warnings.push(format!("{name}: cached archive failed verification"));
@@ -291,6 +292,7 @@ pub fn install_graph(
                                 "cached archive failed verification; {}",
                                 error.message
                             ))
+                            .with_code("archive_integrity_failure")
                         })?
                     }
                     Err(CacheError::Miss(_)) => {

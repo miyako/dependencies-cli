@@ -39,6 +39,83 @@ fn provider_error(error: ProviderError) -> GraphError {
     }
 }
 
+enum PinValidation {
+    Usable {
+        release: Option<Value>,
+        warning: Option<String>,
+    },
+    Changed,
+}
+
+fn validate_online_pin(
+    provider: &dyn Provider,
+    repository: &str,
+    pin: &ReceiptComponent,
+    gitlab: bool,
+    offline: bool,
+) -> Result<PinValidation, GraphError> {
+    if offline {
+        return Ok(PinValidation::Usable {
+            release: None,
+            warning: None,
+        });
+    }
+    let release = match provider.release_by_tag(repository, &pin.tag) {
+        Ok(release) => release,
+        Err(error @ (ProviderError::Auth(_) | ProviderError::Invalid(_))) => {
+            return Err(provider_error(error))
+        }
+        Err(error) => {
+            return Ok(PinValidation::Usable {
+                release: None,
+                warning: Some(format!(
+                    "{repository}@{}: release lookup failed ({error}); using verified receipt data",
+                    pin.tag
+                )),
+            })
+        }
+    };
+    let asset = match if gitlab {
+        gitlab_asset(&release)
+    } else {
+        github_asset(repository, &release)
+    } {
+        Ok(asset) => asset,
+        Err(error @ ProviderError::Invalid(_)) => return Err(provider_error(error)),
+        Err(error) => {
+            return Ok(PinValidation::Usable {
+                release: None,
+                warning: Some(format!(
+                    "{repository}@{}: release lookup failed ({error}); using verified receipt data",
+                    pin.tag
+                )),
+            })
+        }
+    };
+    if let Some(size) = asset.get("size").filter(|size| !size.is_null()) {
+        if size
+            .as_u64()
+            .ok_or_else(|| GraphError::fatal("invalid release asset size"))?
+            != pin.archiveSize
+        {
+            return Ok(PinValidation::Changed);
+        }
+    }
+    if let Some(digest) = asset
+        .get("digest")
+        .and_then(Value::as_str)
+        .and_then(|value| value.strip_prefix("sha256:"))
+    {
+        if !digest.eq_ignore_ascii_case(&pin.archiveSha256) {
+            return Ok(PinValidation::Changed);
+        }
+    }
+    Ok(PinValidation::Usable {
+        release: Some(release),
+        warning: None,
+    })
+}
+
 pub fn declarations(package: &Path) -> Result<Declarations, String> {
     let mut entries = load_manifest(&package.join("Project/Sources/dependencies.json"))
         .map_err(|error| error.to_string())?;
@@ -388,11 +465,25 @@ impl GraphSource for ProjectSource {
             if let Some(pin) =
                 self.matching_pin(name, declaration, repository, host, true, selected_tag)
             {
-                self.details.get_mut(name).expect("detail exists").pinned = true;
-                return Ok(Node {
-                    tag: Some(pin.tag),
-                    children: Map::new(),
-                });
+                let provider = self.gitlab.get(&base).expect("provider exists");
+                match validate_online_pin(provider.as_ref(), repository, &pin, true, self.offline)?
+                {
+                    PinValidation::Usable { release, warning } => {
+                        if let Some(warning) = warning {
+                            self.warnings.push(warning);
+                        }
+                        let detail = self.details.get_mut(name).expect("detail exists");
+                        detail.pinned = true;
+                        detail.release = release;
+                        return Ok(Node {
+                            tag: Some(pin.tag),
+                            children: Map::new(),
+                        });
+                    }
+                    PinValidation::Changed => self
+                        .warnings
+                        .push(format!("{name}: release asset changed; ignoring stale pin")),
+                }
             }
             let provider = self.gitlab.get(&base).expect("provider exists");
             let tag = self.select(
@@ -434,15 +525,33 @@ impl GraphSource for ProjectSource {
             if let Some(pin) =
                 self.matching_pin(name, declaration, repository, None, false, selected_tag)
             {
-                let children = pin
-                    .dependencies
-                    .and_then(|value| value.as_object().cloned())
-                    .ok_or("missing pinned dependency metadata")?;
-                self.details.get_mut(name).expect("detail exists").pinned = true;
-                return Ok(Node {
-                    tag: Some(pin.tag),
-                    children,
-                });
+                match validate_online_pin(
+                    self.github.as_ref(),
+                    repository,
+                    &pin,
+                    false,
+                    self.offline,
+                )? {
+                    PinValidation::Usable { release, warning } => {
+                        if let Some(warning) = warning {
+                            self.warnings.push(warning);
+                        }
+                        let children = pin
+                            .dependencies
+                            .and_then(|value| value.as_object().cloned())
+                            .ok_or("missing pinned dependency metadata")?;
+                        let detail = self.details.get_mut(name).expect("detail exists");
+                        detail.pinned = true;
+                        detail.release = release;
+                        return Ok(Node {
+                            tag: Some(pin.tag),
+                            children,
+                        });
+                    }
+                    PinValidation::Changed => self
+                        .warnings
+                        .push(format!("{name}: release asset changed; ignoring stale pin")),
+                }
             }
             let tag = self.select(
                 self.github.as_ref(),
@@ -524,6 +633,78 @@ mod tests {
     use crate::{graph, provider::ProviderError};
     use serde_json::json;
     use std::fs;
+
+    fn test_pin() -> ReceiptComponent {
+        ReceiptComponent {
+            provider: "github".into(),
+            repository: "o/r".into(),
+            host: None,
+            tag: "v1".into(),
+            declaration: Some(json!({"github":"o/r","version":"latest"})),
+            dependencies: Some(json!({})),
+            archiveSha256: "a".repeat(64),
+            archiveSize: 3,
+            installedPath: "r.4dbase".into(),
+            installedTreeSha256: "b".repeat(64),
+            primary: true,
+            installedBy: "dependencies-cli".into(),
+        }
+    }
+
+    struct RejectingProvider;
+    impl Provider for RejectingProvider {
+        fn latest_release(&self, _: &str) -> Result<Value, ProviderError> {
+            panic!("unexpected lookup")
+        }
+        fn release_by_tag(&self, _: &str, _: &str) -> Result<Value, ProviderError> {
+            Err(ProviderError::Auth(401))
+        }
+        fn releases(&self, _: &str) -> Result<Vec<Value>, ProviderError> {
+            panic!("unexpected lookup")
+        }
+        fn child_dependencies(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<Map<String, Value>>, ProviderError> {
+            panic!("unexpected lookup")
+        }
+        fn download_asset(&self, _: &Value) -> Result<Vec<u8>, ProviderError> {
+            panic!("unexpected download")
+        }
+    }
+
+    #[test]
+    fn online_pin_does_not_hide_rejected_credentials() {
+        let error = match validate_online_pin(&RejectingProvider, "o/r", &test_pin(), false, false)
+        {
+            Err(error) => error,
+            Ok(_) => panic!("rejected credentials must not use a pin"),
+        };
+        assert!(error.fatal);
+        assert_eq!(error.code, "authentication_failed");
+        assert!(matches!(
+            validate_online_pin(&RejectingProvider, "o/r", &test_pin(), false, true),
+            Ok(PinValidation::Usable { .. })
+        ));
+    }
+
+    #[test]
+    fn changed_release_asset_invalidates_a_verified_pin() {
+        let mut provider = FakeProvider::default();
+        provider.releases.insert("o/r".into(), vec![json!({"tag_name":"v1", "assets":[{"name":"r.zip","size":3,"digest":format!("sha256:{}", "c".repeat(64))}]})]);
+        assert!(matches!(
+            validate_online_pin(&provider, "o/r", &test_pin(), false, false),
+            Ok(PinValidation::Changed)
+        ));
+        assert!(matches!(
+            validate_online_pin(&FakeProvider::default(), "o/r", &test_pin(), false, false),
+            Ok(PinValidation::Usable {
+                warning: Some(_),
+                ..
+            })
+        ));
+    }
 
     #[derive(Default)]
     struct FakeProvider {

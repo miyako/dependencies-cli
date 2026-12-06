@@ -142,24 +142,8 @@ impl Receipt {
 }
 
 pub fn safe_component_name(name: &str) -> bool {
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
-        || name.ends_with(['.', ' '])
-        || name.chars().any(|c| c.is_control())
-        || name.to_ascii_lowercase().starts_with(".dependencies-cli")
-    {
-        return false;
-    }
-    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
-    !(matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || stem.strip_prefix("COM").is_some_and(|suffix| {
-            matches!(suffix, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
-        })
-        || stem.strip_prefix("LPT").is_some_and(|suffix| {
-            matches!(suffix, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
-        }))
+    crate::archive::portable_path_component(name)
+        && !name.to_ascii_lowercase().starts_with(".dependencies-cli")
 }
 
 fn valid_sha256(value: &str) -> bool {

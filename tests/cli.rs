@@ -236,6 +236,47 @@ fn report_file_matches_json_stdout_and_dry_run_does_not_write_it() {
     assert_eq!(output.status.code(), Some(2));
     assert!(!other.exists());
     assert!(!project.path().join("Components").exists());
+    let output = Command::new(env!("CARGO_BIN_EXE_dependencies-cli"))
+        .args(["clean-cache", "--dry-run", "--json", "--report-file"])
+        .arg(&other)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!other.exists());
+}
+
+#[test]
+fn json_and_report_file_capture_early_errors_without_credentials() {
+    let temp = tempfile::tempdir().unwrap();
+    let report_path = temp.path().join("error.json");
+    let output = Command::new(env!("CARGO_BIN_EXE_dependencies-cli"))
+        .args(["check", "--json", "--report-file"])
+        .arg(&report_path)
+        .arg(temp.path().join("missing"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["errors"][0]["code"], "project_not_found");
+    assert_eq!(
+        report,
+        serde_json::from_slice::<serde_json::Value>(&fs::read(report_path).unwrap()).unwrap()
+    );
+
+    let project = project();
+    let token_file = project.path().join("bad-token.json");
+    fs::write(&token_file, b"private-token-value").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_dependencies-cli"))
+        .args(["check", "--offline", "--json", "--github-token-file"])
+        .arg(&token_file)
+        .arg(project.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["errors"][0]["code"], "token_file_invalid");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("private-token-value"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("private-token-value"));
 }
 
 #[test]

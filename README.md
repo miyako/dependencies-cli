@@ -40,6 +40,53 @@ reports.
 The graph core covers a subset of the reference's precedence, conflict and
 cycle behavior; full differential testing remains outstanding.
 
-The experimental provider transport rejects non-public destinations and pins
-validated DNS results to prevent redirects from reaching private addresses. It
-does not use proxy environment variables; proxy support needs a safe design.
+The experimental provider transport rejects non-public destinations, pins
+validated DNS results, and does not use proxy environment variables.
+
+## CI
+
+```sh
+dependencies-cli install --json ./MyProject
+tool4d --project=./MyProject/Project/MyProject.4DProject
+```
+
+For CI on a platform without a verified Components layout, installation is
+disabled unless explicitly enabled with `--experimental-components-layout`.
+`--runtime-version` supplies the target version; alternatively,
+`--runtime-path /path/to/tool4d` queries `--version`. An explicit version takes
+precedence. `--report-file` atomically writes the JSON report and cannot be
+combined with `--dry-run`.
+
+The receipt is `Components/.dependencies-cli.json`, not 4D's dependency lock.
+Use `dependencies-cli verify PROJECT` to check managed trees. Cache cleanup is
+separate: `dependencies-cli clean-cache --dry-run` previews removal and
+`dependencies-cli clean-cache --yes` removes only recognized archives from the
+marked user cache.
+
+## Release automation
+
+`build.yml` tests and builds macOS universal, Windows x64/arm64 and static
+Linux x64/arm64 artifacts. It runs the reference resolver matrix and pinned
+tool4d smoke tests on macOS and Windows. `bump.yml` opens a reviewable version
+bump PR without publishing. `release.yml` requires the tag to match
+`Cargo.toml`, all build/smoke jobs to pass, and Apple notarization and
+verification before creating a release. The token-using tool4d smoke job is
+skipped for pull requests from forks; release runs do not skip it.
+
+Configure these Actions secrets before releasing:
+
+| Secret | Value |
+| --- | --- |
+| `MACOS_CERTIFICATE_P12` | Base64-encoded Developer ID Application `.p12` |
+| `MACOS_CERTIFICATE_PASSWORD` | Password for the `.p12` |
+| `KEYCHAIN_PASSWORD` | Password for the temporary CI keychain |
+| `APPLE_API_KEY_ID` | App Store Connect API key ID |
+| `APPLE_API_ISSUER` | App Store Connect API issuer ID |
+| `APPLE_API_KEY_P8` | Base64-encoded App Store Connect `.p8` key |
+
+The workflow signs the universal executable with hardened runtime, notarizes
+the distribution ZIP, and verifies the extracted executable and both
+architectures. Apple does not support stapling tickets to ZIP files or
+standalone binaries; Gatekeeper can retrieve the ticket online. Signing,
+notarization, Linux musl builds and Windows tool4d execution still require
+successful CI runs before release.

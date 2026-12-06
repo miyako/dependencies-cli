@@ -30,6 +30,33 @@ pub fn sha256(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+pub fn portable_path_component(name: &str) -> bool {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
+        || name.ends_with(['.', ' '])
+        || name.chars().any(|character| character.is_control())
+    {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    !(matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || stem.strip_prefix("COM").is_some_and(|suffix| {
+        matches!(
+            suffix,
+            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+        )
+    }) || stem.strip_prefix("LPT").is_some_and(|suffix| {
+        matches!(
+            suffix,
+            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+        )
+    }))
+}
+
 pub fn sha256_file(path: &Path) -> Result<String, ArchiveError> {
     let mut file = File::open(path).map_err(|e| ArchiveError::Io(e.to_string()))?;
     let mut hasher = Sha256::new();
@@ -116,13 +143,9 @@ pub fn safe_extract(archive: &Path, dest: &Path) -> Result<PathBuf, ArchiveError
             || name.contains(':')
             || name.len() > 4096
             || parts.len() > 128
-            || parts.iter().any(|part| {
-                part.is_empty()
-                    || *part == "."
-                    || *part == ".."
-                    || part.len() > 255
-                    || part.ends_with(['.', ' '])
-            })
+            || parts
+                .iter()
+                .any(|part| part.len() > 255 || !portable_path_component(part))
         {
             return Err(ArchiveError::Unsafe(name));
         }
@@ -276,6 +299,10 @@ mod tests {
             vec!["Same", "same"],
             vec!["file", "file/child"],
             vec!["file/child", "file"],
+            vec!["component/NUL.txt"],
+            vec!["component/COM¹"],
+            vec!["component/CONOUT$"],
+            vec!["component/a?b"],
         ] {
             let temp = tempfile::tempdir().unwrap();
             let archive = temp.path().join("a.zip");

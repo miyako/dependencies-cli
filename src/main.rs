@@ -76,6 +76,62 @@ fn save_report(report: &Value, path: Option<&Path>) -> Result<(), String> {
     Ok(())
 }
 
+fn is_dry_run(cli: &Cli) -> bool {
+    cli.dry_run
+        || matches!(
+            &cli.command,
+            Some(Command::CleanCache { dry_run: true, .. })
+        )
+}
+
+fn abort(cli: &Cli, status: i32, code: &str, message: impl std::fmt::Display) -> ! {
+    let command = match &cli.command {
+        Some(Command::Install { .. }) | None => {
+            if cli.dry_run {
+                "check"
+            } else {
+                "install"
+            }
+        }
+        Some(Command::Check { .. }) => "check",
+        Some(Command::List { .. }) => "list",
+        Some(Command::Verify { .. }) => "verify",
+        Some(Command::CleanCache { .. }) => "clean-cache",
+    };
+    let report = json!({
+        "schemaVersion":1,"complete":false,"command":command,"package":null,
+        "componentsDirectory":null,"runtime":null,"resolved":{},"dependencies":[],
+        "incomplete":[],"warnings":[],"errors":[{"code":code,"message":message.to_string()}]
+    });
+    if !is_dry_run(cli) {
+        persist_report(cli, &report);
+    }
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).expect("serialise error report")
+        );
+    } else {
+        eprintln!("{message}");
+    }
+    std::process::exit(status);
+}
+
+fn persist_report(cli: &Cli, report: &Value) {
+    if let Err(error) = save_report(report, cli.report_file.as_deref()) {
+        if cli.json {
+            println!(
+                "{}",
+                json!({"schemaVersion":1,"complete":false,"command":report["command"],
+                "errors":[{"code":"report_write_failed","message":error}]})
+            );
+        } else {
+            eprintln!("report: {error}");
+        }
+        std::process::exit(1);
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
     Install {
@@ -212,35 +268,48 @@ fn detect_runtime_version(path: &Path) -> Result<String, String> {
 }
 
 fn main() {
-    let cli = Cli::parse();
-    if cli.dry_run && cli.report_file.is_some() {
-        eprintln!("--dry-run cannot write --report-file");
-        std::process::exit(2);
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error)
+            if matches!(
+                error.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) =>
+        {
+            error.exit()
+        }
+        Err(error) => {
+            if std::env::args_os().any(|argument| argument == "--json") {
+                println!(
+                    "{}",
+                    json!({"schemaVersion":1,"complete":false,"command":null,"errors":[{"code":"invalid_arguments","message":"invalid command-line arguments"}]})
+                );
+                std::process::exit(2);
+            }
+            error.exit()
+        }
+    };
+    if is_dry_run(&cli) && cli.report_file.is_some() {
+        abort(
+            &cli,
+            2,
+            "invalid_arguments",
+            "--dry-run cannot write --report-file",
+        );
     }
     if let Some(Command::CleanCache { dry_run, yes }) = &cli.command {
-        let root = cache_directory().unwrap_or_else(|error| {
-            eprintln!("{error}");
-            std::process::exit(2);
-        });
+        let root = cache_directory()
+            .unwrap_or_else(|error| abort(&cli, 2, "invalid_configuration", error));
         let report = match std::fs::symlink_metadata(&root) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 json!({"schemaVersion":1,"command":"clean-cache","removed":[],"dryRun":dry_run})
             }
-            Err(error) => {
-                eprintln!("cache: {error}");
-                std::process::exit(1);
-            }
+            Err(error) => abort(&cli, 1, "filesystem_error", format!("cache: {error}")),
             Ok(_) => Cache::open_existing(&root)
                 .and_then(|cache| cache.clean(*dry_run, *yes))
-                .unwrap_or_else(|error| {
-                    eprintln!("cache: {error}");
-                    std::process::exit(2);
-                }),
+                .unwrap_or_else(|error| abort(&cli, 2, "cache_invalid", format!("cache: {error}"))),
         };
-        save_report(&report, cli.report_file.as_deref()).unwrap_or_else(|error| {
-            eprintln!("report: {error}");
-            std::process::exit(1);
-        });
+        persist_report(&cli, &report);
         if cli.json {
             println!(
                 "{}",
@@ -264,13 +333,15 @@ fn main() {
             .as_ref()
             .or(cli.project.as_ref())
             .unwrap_or_else(|| {
-                eprintln!("a project directory or .4DProject file is required");
-                std::process::exit(2);
+                abort(
+                    &cli,
+                    2,
+                    "project_not_found",
+                    "a project directory or .4DProject file is required",
+                )
             });
-        let package = locate_project(project).unwrap_or_else(|error| {
-            eprintln!("{error}");
-            std::process::exit(2);
-        });
+        let package = locate_project(project)
+            .unwrap_or_else(|error| abort(&cli, 2, "project_not_found", error));
         let components = cli
             .components
             .clone()
@@ -293,10 +364,7 @@ fn main() {
         let complete = failures.is_empty();
         let report = json!({"schemaVersion":1,"complete":complete,"command":"verify","package":package,
             "componentsDirectory":components,"verificationFailures":failures});
-        save_report(&report, cli.report_file.as_deref()).unwrap_or_else(|error| {
-            eprintln!("report: {error}");
-            std::process::exit(1);
-        });
+        persist_report(&cli, &report);
         if cli.json {
             println!(
                 "{}",
@@ -343,13 +411,15 @@ fn main() {
         _ => unreachable!(),
     };
     let Some(project) = project else {
-        eprintln!("a project directory or .4DProject file is required");
-        std::process::exit(2);
+        abort(
+            &cli,
+            2,
+            "project_not_found",
+            "a project directory or .4DProject file is required",
+        );
     };
-    let package = locate_project(project).unwrap_or_else(|error| {
-        eprintln!("{error}");
-        std::process::exit(2);
-    });
+    let package =
+        locate_project(project).unwrap_or_else(|error| abort(&cli, 2, "project_not_found", error));
     let runtime = match cli
         .runtime
         .as_deref()
@@ -361,29 +431,34 @@ fn main() {
         "tool4d" => "tool4d",
         "4d" => "4D",
         "4d server" => "4D Server",
-        _ => {
-            eprintln!("runtime must be tool4d, 4D or 4D Server");
-            std::process::exit(2);
-        }
+        _ => abort(
+            &cli,
+            2,
+            "invalid_arguments",
+            "runtime must be tool4d, 4D or 4D Server",
+        ),
     };
     if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
         && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted")
         && runtime != "tool4d"
     {
-        eprintln!("4D and 4D Server are only allowed on self-hosted runners");
-        std::process::exit(2);
+        abort(
+            &cli,
+            2,
+            "runner_policy",
+            "4D and 4D Server are only allowed on self-hosted runners",
+        );
     }
     let runtime_version = match (&cli.runtime_version, &cli.runtime_path) {
         (Some(version), _) => Some(version.clone()),
-        (None, Some(path)) => Some(detect_runtime_version(path).unwrap_or_else(|error| {
-            eprintln!("{error}");
-            std::process::exit(2);
-        })),
+        (None, Some(path)) => Some(
+            detect_runtime_version(path)
+                .unwrap_or_else(|error| abort(&cli, 2, "runtime_version_invalid", error)),
+        ),
         (None, None) => None,
     };
     if installing && !cfg!(target_os = "macos") && !cli.experimental_components_layout {
-        eprintln!("Components installation layout is not yet validated on this platform; pass --experimental-components-layout only for testing.");
-        std::process::exit(2);
+        abort(&cli, 2, "platform_not_validated", "Components installation layout is not yet validated on this platform; pass --experimental-components-layout only for testing.");
     }
     let components = cli
         .components
@@ -391,13 +466,14 @@ fn main() {
         .unwrap_or_else(|| package.join("Components"));
     match std::fs::symlink_metadata(&components) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            eprintln!("Components: {error}");
-            std::process::exit(1);
-        }
+        Err(error) => abort(&cli, 1, "filesystem_error", format!("Components: {error}")),
         Ok(metadata) if !metadata.file_type().is_dir() => {
-            eprintln!("Components must be a directory, not a symlink");
-            std::process::exit(2);
+            abort(
+                &cli,
+                2,
+                "unsafe_path",
+                "Components must be a directory, not a symlink",
+            );
         }
         Ok(_) => {}
     }
@@ -406,18 +482,24 @@ fn main() {
             Installer::new(&components)
                 .and_then(|installer| installer.recover())
                 .unwrap_or_else(|error| {
-                    eprintln!("installation recovery: {error}");
-                    std::process::exit(1);
+                    abort(
+                        &cli,
+                        1,
+                        "transaction_recovery_failed",
+                        format!("installation recovery: {error}"),
+                    )
                 });
         } else {
-            eprintln!("an interrupted installation transaction must be recovered before checking");
-            std::process::exit(1);
+            abort(
+                &cli,
+                1,
+                "transaction_recovery_required",
+                "an interrupted installation transaction must be recovered before checking",
+            );
         }
     }
-    let declarations = declarations(&package).unwrap_or_else(|error| {
-        eprintln!("{error}");
-        std::process::exit(2);
-    });
+    let declarations =
+        declarations(&package).unwrap_or_else(|error| abort(&cli, 2, "manifest_invalid", error));
     let mut warnings = declarations.warnings.clone();
     let mut resolved = Map::<String, Value>::new();
     let mut incomplete = Vec::new();
@@ -430,28 +512,19 @@ fn main() {
             .as_deref()
             .map(runtime_anchor)
             .transpose()
-            .unwrap_or_else(|error| {
-                eprintln!("{error}");
-                std::process::exit(2);
-            });
+            .unwrap_or_else(|error| abort(&cli, 2, "runtime_version_invalid", error));
         let github_token = select_token(
-            cli.github_token,
+            cli.github_token.clone(),
             cli.github_token_file.as_deref(),
             std::env::var("DEPENDENCIES_GITHUB_TOKEN").ok(),
         )
-        .unwrap_or_else(|error| {
-            eprintln!("GitHub {error}");
-            std::process::exit(2);
-        });
+        .unwrap_or_else(|error| abort(&cli, 2, "token_file_invalid", format!("GitHub {error}")));
         let gitlab_token = select_token(
-            cli.gitlab_token,
+            cli.gitlab_token.clone(),
             cli.gitlab_token_file.as_deref(),
             std::env::var("DEPENDENCIES_GITLAB_TOKEN").ok(),
         )
-        .unwrap_or_else(|error| {
-            eprintln!("GitLab {error}");
-            std::process::exit(2);
-        });
+        .unwrap_or_else(|error| abort(&cli, 2, "token_file_invalid", format!("GitLab {error}")));
         let mut source = ProjectSource::new(
             package.clone(),
             &declarations,
@@ -463,13 +536,9 @@ fn main() {
         let receipt_path = components.join(".dependencies-cli.json");
         let known_receipt = match std::fs::symlink_metadata(&receipt_path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => {
-                eprintln!("receipt: {error}");
-                std::process::exit(1);
-            }
+            Err(error) => abort(&cli, 1, "filesystem_error", format!("receipt: {error}")),
             Ok(_) => Some(Receipt::load(&receipt_path).unwrap_or_else(|error| {
-                eprintln!("receipt: {error}");
-                std::process::exit(2);
+                abort(&cli, 2, "receipt_invalid", format!("receipt: {error}"))
             })),
         };
         if !cli.update {
@@ -481,21 +550,16 @@ fn main() {
                     }
                     Ok(path) => match std::fs::symlink_metadata(&path) {
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                        Err(error) => {
-                            eprintln!("cache: {error}");
-                            std::process::exit(1);
-                        }
+                        Err(error) => abort(&cli, 1, "filesystem_error", format!("cache: {error}")),
                         Ok(_) => Some(Cache::open_existing(&path).unwrap_or_else(|error| {
-                            eprintln!("cache: {error}");
-                            std::process::exit(2);
+                            abort(&cli, 2, "cache_invalid", format!("cache: {error}"))
                         })),
                     },
                 };
                 let (pins, pin_warnings) =
                     eligible_pins(receipt, &components, existing_cache.as_ref(), cli.offline)
                         .unwrap_or_else(|error| {
-                            eprintln!("receipt: {error}");
-                            std::process::exit(2);
+                            abort(&cli, 2, error.code, format!("receipt: {error}"))
                         });
                 warnings.extend(pin_warnings);
                 source.set_pins(pins);
@@ -506,10 +570,7 @@ fn main() {
             &declarations.entries,
             anchor.as_ref().map(|anchor| anchor.0.as_str()),
         )
-        .unwrap_or_else(|error| {
-            eprintln!("{error}");
-            std::process::exit(1);
-        });
+        .unwrap_or_else(|error| abort(&cli, 1, "graph_nonconvergent", error));
         warnings.extend(graph.warnings.clone());
         warnings.extend(source.warnings.clone());
         fatal = graph
@@ -531,14 +592,10 @@ fn main() {
                         .get(&entry.name)
                         .is_some_and(|detail| detail.provider != "local")
             }) {
-            let cache_root = cache_directory().unwrap_or_else(|error| {
-                eprintln!("{error}");
-                std::process::exit(2);
-            });
-            let cache = Cache::open(&cache_root).unwrap_or_else(|error| {
-                eprintln!("cache: {error}");
-                std::process::exit(1);
-            });
+            let cache_root = cache_directory()
+                .unwrap_or_else(|error| abort(&cli, 2, "invalid_configuration", error));
+            let cache = Cache::open(&cache_root)
+                .unwrap_or_else(|error| abort(&cli, 1, "cache_invalid", format!("cache: {error}")));
             install_graph(
                 &graph,
                 &source.details,
@@ -659,10 +716,7 @@ fn main() {
         "incomplete": incomplete,
         "warnings": warnings,
     });
-    save_report(&report, cli.report_file.as_deref()).unwrap_or_else(|error| {
-        eprintln!("report: {error}");
-        std::process::exit(1);
-    });
+    persist_report(&cli, &report);
     if cli.json {
         println!(
             "{}",
