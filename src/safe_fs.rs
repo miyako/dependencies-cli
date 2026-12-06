@@ -257,8 +257,10 @@ pub(crate) fn rename_noreplace(
     let source = CString::new(source).map_err(io::Error::other)?;
     let target = CString::new(target).map_err(io::Error::other)?;
     #[cfg(any(target_os = "linux", target_os = "android"))]
+    // Some musl versions do not export a renameat2 wrapper.
     let result = unsafe {
-        libc::renameat2(
+        libc::syscall(
+            libc::SYS_renameat2,
             source_dir.as_raw_fd(),
             source.as_ptr(),
             target_dir.as_raw_fd(),
