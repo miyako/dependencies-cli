@@ -20,12 +20,12 @@ fn incomplete_operations_fail_without_changing_components() {
     fs::create_dir_all(&component).unwrap();
     fs::write(component.join("data"), b"user data").unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_dependencies-cli"))
-        .args(["install", "--force"])
+        .args(["install", "--force", "--dry-run", "--offline"])
         .arg(project.path())
         .output()
         .unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("not implemented"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("offline"));
     assert_eq!(fs::read(component.join("data")).unwrap(), b"user data");
     assert!(!project
         .path()
@@ -51,6 +51,7 @@ fn verify_reads_receipt_without_network_and_detects_changes() {
             host: None,
             tag: "v1".into(),
             declaration: None,
+            dependencies: None,
             archiveSha256: "a".repeat(64),
             archiveSize: 1,
             installedPath: "manual.4dbase".into(),
@@ -145,6 +146,10 @@ fn offline_check_reports_missing_metadata_without_changes() {
             .as_str()
             .unwrap()
             .contains("offline"));
+        assert_eq!(
+            report["dependencies"][0]["errors"][0]["code"],
+            "offline_cache_miss"
+        );
         assert!(!project.path().join("Components").exists());
     }
 }
@@ -191,6 +196,49 @@ fn list_rejects_malformed_environment() {
 }
 
 #[test]
+fn missing_manifest_is_an_empty_dependency_set() {
+    let project = project();
+    fs::remove_file(project.path().join("Project/Sources/dependencies.json")).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_dependencies-cli"))
+        .args(["check", "--offline", "--json"])
+        .arg(project.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["complete"], true);
+    assert!(report["dependencies"].as_array().unwrap().is_empty());
+    assert!(!project.path().join("Components").exists());
+}
+
+#[test]
+fn report_file_matches_json_stdout_and_dry_run_does_not_write_it() {
+    let project = project();
+    let report_path = project.path().join("report.json");
+    let output = Command::new(env!("CARGO_BIN_EXE_dependencies-cli"))
+        .args(["check", "--offline", "--json", "--report-file"])
+        .arg(&report_path)
+        .arg(project.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+        serde_json::from_slice::<serde_json::Value>(&fs::read(&report_path).unwrap()).unwrap()
+    );
+    let other = project.path().join("dry-run-report.json");
+    let output = Command::new(env!("CARGO_BIN_EXE_dependencies-cli"))
+        .args(["install", "--dry-run", "--offline", "--report-file"])
+        .arg(&other)
+        .arg(project.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!other.exists());
+    assert!(!project.path().join("Components").exists());
+}
+
+#[test]
 fn offline_check_supports_local_components_and_no_fail_override() {
     let project = project();
     fs::write(project.path().join("Project/Sources/dependencies.json"),
@@ -210,4 +258,167 @@ fn offline_check_supports_local_components_and_no_fail_override() {
         .unwrap()
         .contains("local component not found"));
     assert!(!project.path().join("Components").exists());
+}
+
+#[test]
+fn no_fail_on_incomplete_cannot_suppress_security_policy_errors() {
+    let project = project();
+    fs::write(project.path().join("Project/Sources/dependencies.json"),
+        r#"{"dependencies":{"bad":{"gitlab":"group/project","host":"http://127.0.0.1","tag":"v1"}}}"#).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_dependencies-cli"))
+        .args([
+            "check",
+            "--offline",
+            "--json",
+            "--runtime-version",
+            "21R5",
+            "--no-fail-on-incomplete",
+        ])
+        .arg(project.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["complete"], false);
+    assert!(!project.path().join("Components").exists());
+}
+
+#[test]
+fn offline_install_reuses_verified_pins_and_restores_from_cache() {
+    use dependencies_cli::{
+        archive::sha256,
+        cache::Cache,
+        installer::Installer,
+        receipt::{Receipt, ReceiptComponent},
+    };
+    use std::{collections::BTreeMap, io::Write};
+    let project = project();
+    let components = project.path().join("Components");
+    let mut buffer = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut buffer);
+        let options = zip::write::SimpleFileOptions::default();
+        writer
+            .start_file("manual.4dbase/Project/c.4DProject", options)
+            .unwrap();
+        writer.write_all(b"{}").unwrap();
+        writer.start_file("manual.4dbase/data", options).unwrap();
+        writer.write_all(b"verified").unwrap();
+        writer.finish().unwrap();
+    }
+    let archive = buffer.into_inner();
+    let home = tempfile::tempdir().unwrap();
+    #[cfg(target_os = "macos")]
+    let cache_path = home.path().join("Library/Caches/dependencies-cli");
+    #[cfg(target_os = "windows")]
+    let cache_path = home.path().join("dependencies-cli");
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let cache_path = home.path().join(".cache/dependencies-cli");
+    Cache::open(&cache_path).unwrap().store(&archive).unwrap();
+    let receipt = Receipt {
+        schemaVersion: 1,
+        toolVersion: "0.1.0".into(),
+        package: serde_json::json!({}),
+        runtime: serde_json::json!({}),
+        components: BTreeMap::new(),
+    };
+    let component = ReceiptComponent {
+        provider: "github".into(),
+        repository: "owner/repo".into(),
+        host: None,
+        tag: "v1".into(),
+        declaration: Some(serde_json::json!({"github":"owner/repo","tag":"v1"})),
+        dependencies: Some(serde_json::json!({})),
+        archiveSha256: sha256(&archive),
+        archiveSize: archive.len() as u64,
+        installedPath: String::new(),
+        installedTreeSha256: String::new(),
+        primary: true,
+        installedBy: "dependencies-cli".into(),
+    };
+    Installer::new(&components)
+        .unwrap()
+        .install(
+            "manual",
+            "manual.4dbase",
+            &archive,
+            receipt,
+            component,
+            false,
+        )
+        .unwrap();
+    let run = |extra: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dependencies-cli"));
+        command
+            .args([
+                "install",
+                "--offline",
+                "--json",
+                "--experimental-components-layout",
+            ])
+            .args(extra)
+            .arg(project.path())
+            .env("HOME", home.path());
+        #[cfg(target_os = "windows")]
+        command.env("LOCALAPPDATA", home.path());
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        command.env_remove("XDG_CACHE_HOME");
+        command.output().unwrap()
+    };
+    let output = run(&[]);
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["dependencies"][0]
+            ["status"],
+        "already_installed"
+    );
+    fs::rename(
+        components.join("manual.4dbase"),
+        project.path().join("backup"),
+    )
+    .unwrap();
+    let output = run(&[]);
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["dependencies"][0]
+            ["status"],
+        "installed"
+    );
+    assert_eq!(
+        fs::read(components.join("manual.4dbase/data")).unwrap(),
+        b"verified"
+    );
+    let output = run(&["--update"]);
+    assert_eq!(output.status.code(), Some(3));
+    fs::rename(
+        components.join("manual.4dbase"),
+        project.path().join("backup2"),
+    )
+    .unwrap();
+    fs::write(
+        cache_path
+            .join("archives")
+            .join(format!("{}.zip", sha256(&archive))),
+        b"corrupted",
+    )
+    .unwrap();
+    let output = run(&["--no-fail-on-incomplete"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!components.join("manual.4dbase").exists());
+    fs::rename(
+        project.path().join("backup2"),
+        components.join("manual.4dbase"),
+    )
+    .unwrap();
+    fs::write(
+        project.path().join("Project/Sources/dependencies.json"),
+        r#"{"dependencies":{"manual":{"github":"owner/repo","tag":"v2"}}}"#,
+    )
+    .unwrap();
+    let output = run(&[]);
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(
+        fs::read(components.join("manual.4dbase/data")).unwrap(),
+        b"verified"
+    );
 }

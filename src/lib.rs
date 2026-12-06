@@ -3,6 +3,7 @@ pub mod cache;
 pub mod graph;
 pub mod installer;
 pub mod manifest;
+pub mod operations;
 pub mod project;
 pub mod provider;
 pub mod receipt;

@@ -1,9 +1,10 @@
-use crate::graph::{GraphSource, Node};
+use crate::graph::{GraphError, GraphSource, Node};
 use crate::manifest::{find_environment, load_manifest};
 use crate::provider::{
     github_asset, gitlab_asset, gitlab_compatibility, select_tag, GitHubProvider,
-    GitLabCompatibility, GitLabProvider, Provider,
+    GitLabCompatibility, GitLabProvider, Provider, ProviderError,
 };
+use crate::receipt::ReceiptComponent;
 use crate::resolver::{classify_for_provider, runtime_anchor, DeclarationKind};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -14,6 +15,28 @@ pub struct Declarations {
     pub environment: Option<PathBuf>,
     pub environment_names: Vec<String>,
     pub warnings: Vec<String>,
+}
+
+fn provider_error(error: ProviderError) -> GraphError {
+    let code = match &error {
+        ProviderError::Http(_) => "http_error",
+        ProviderError::NotFound => "repository_not_found",
+        ProviderError::Auth(_) => "authentication_failed",
+        ProviderError::RateLimit(_) => "rate_limit",
+        ProviderError::Network(message) if message.starts_with("offline:") => "offline_cache_miss",
+        ProviderError::Network(_) => "transport_error",
+        ProviderError::ReleaseNotFound => "release_not_found",
+        ProviderError::NoMatchingRelease => "no_matching_version",
+        ProviderError::MissingAsset(_) => "missing_release_asset",
+        ProviderError::InvalidManifest(_) => "nested_manifest_failure",
+        ProviderError::Invalid(_) => "invalid_input",
+    };
+    let fatal = matches!(error, ProviderError::Invalid(_) | ProviderError::Auth(_));
+    if fatal {
+        GraphError::fatal(error.to_string()).with_code(code)
+    } else {
+        GraphError::incomplete(error.to_string()).with_code(code)
+    }
 }
 
 pub fn declarations(package: &Path) -> Result<Declarations, String> {
@@ -57,6 +80,7 @@ pub struct Detail {
     pub host: Option<String>,
     pub path: Option<String>,
     pub release: Option<Value>,
+    pub pinned: bool,
 }
 
 pub struct ProjectSource {
@@ -68,6 +92,7 @@ pub struct ProjectSource {
     gitlab: HashMap<String, Box<dyn Provider>>,
     gitlab_token: Option<String>,
     offline: bool,
+    pins: HashMap<String, ReceiptComponent>,
     pub details: HashMap<String, Detail>,
     pub warnings: Vec<String>,
 }
@@ -94,8 +119,115 @@ impl ProjectSource {
             gitlab: HashMap::new(),
             gitlab_token,
             offline,
+            pins: HashMap::new(),
             details: HashMap::new(),
             warnings: Vec::new(),
+        }
+    }
+
+    pub fn set_pins(&mut self, pins: HashMap<String, ReceiptComponent>) {
+        self.pins = pins;
+    }
+
+    pub fn pin(&self, name: &str) -> Option<&ReceiptComponent> {
+        self.details.get(name).filter(|detail| detail.pinned)?;
+        self.pins.get(name)
+    }
+
+    fn matching_pin(
+        &self,
+        name: &str,
+        declaration: &Value,
+        repository: &str,
+        host: Option<&str>,
+        gitlab: bool,
+        selected_tag: Option<&str>,
+    ) -> Option<ReceiptComponent> {
+        let pin = self.pins.get(name)?;
+        if pin.provider != if gitlab { "gitlab" } else { "github" }
+            || pin.repository != repository
+            || pin
+                .host
+                .as_deref()
+                .unwrap_or("https://gitlab.com")
+                .trim_end_matches('/')
+                != host.unwrap_or("https://gitlab.com").trim_end_matches('/')
+            || pin.declaration.as_ref() != Some(declaration)
+            || selected_tag.is_some_and(|tag| tag != pin.tag)
+        {
+            return None;
+        }
+        if !self.declaration_allows(&pin.tag, declaration, gitlab)
+            || !pin.dependencies.as_ref().is_some_and(Value::is_object)
+        {
+            return None;
+        }
+        Some(pin.clone())
+    }
+
+    fn declaration_allows(&self, tag: &str, declaration: &Value, gitlab: bool) -> bool {
+        let Ok(kind) = classify_for_provider(declaration, gitlab) else {
+            return false;
+        };
+        match kind {
+            DeclarationKind::Tag(value) => value == tag,
+            DeclarationKind::Range(constraints) => crate::resolver::satisfies(tag, &constraints),
+            DeclarationKind::Anchor(value) if value == "runtime" => self
+                .runtime_version
+                .as_deref()
+                .and_then(|version| runtime_anchor(version).ok())
+                .is_some_and(|(anchor, _)| crate::resolver::anchor_allows(tag, &anchor)),
+            DeclarationKind::Anchor(value) => crate::resolver::anchor_allows(tag, &value),
+            DeclarationKind::Latest | DeclarationKind::Highest => true,
+        }
+    }
+
+    pub fn download(&self, name: &str) -> Result<Vec<u8>, GraphError> {
+        let detail = self
+            .details
+            .get(name)
+            .ok_or("missing resolved component metadata")?;
+        let repository = detail
+            .repository
+            .as_deref()
+            .ok_or("missing repository identity")?;
+        match detail.provider.as_str() {
+            "github" => {
+                let fetched;
+                let release = if let Some(release) = detail.release.as_ref() {
+                    release
+                } else {
+                    let tag = self.pin(name).ok_or("missing pinned release")?.tag.as_str();
+                    fetched = self
+                        .github
+                        .release_by_tag(repository, tag)
+                        .map_err(provider_error)?;
+                    &fetched
+                };
+                let asset = github_asset(repository, release).map_err(provider_error)?;
+                self.github.download_asset(asset).map_err(provider_error)
+            }
+            "gitlab" => {
+                let host = detail
+                    .host
+                    .as_deref()
+                    .unwrap_or("https://gitlab.com")
+                    .trim_end_matches('/');
+                let provider = self.gitlab.get(host).ok_or("missing GitLab client")?;
+                let fetched;
+                let release = if let Some(release) = detail.release.as_ref() {
+                    release
+                } else {
+                    let tag = self.pin(name).ok_or("missing pinned release")?.tag.as_str();
+                    fetched = provider
+                        .release_by_tag(repository, tag)
+                        .map_err(provider_error)?;
+                    &fetched
+                };
+                let asset = gitlab_asset(release).map_err(provider_error)?;
+                provider.download_asset(asset).map_err(provider_error)
+            }
+            _ => Err("local components are not downloaded".into()),
         }
     }
 
@@ -106,11 +238,12 @@ impl ProjectSource {
         declaration: &Value,
         selected_tag: Option<&str>,
         gitlab: bool,
-    ) -> Result<String, String> {
+    ) -> Result<String, GraphError> {
         if let Some(tag) = selected_tag {
             return Ok(tag.to_string());
         }
-        let kind = classify_for_provider(declaration, gitlab).map_err(|error| error.to_string())?;
+        let kind = classify_for_provider(declaration, gitlab)
+            .map_err(|error| GraphError::fatal(error.to_string()))?;
         let kind = match kind {
             DeclarationKind::Anchor(value) if value == "runtime" => {
                 let version = self
@@ -119,13 +252,13 @@ impl ProjectSource {
                     .ok_or("\"version\": \"4d\" needs --runtime-version")?;
                 DeclarationKind::Anchor(
                     runtime_anchor(version)
-                        .map_err(|error| error.to_string())?
+                        .map_err(|error| GraphError::fatal(error.to_string()))?
                         .0,
                 )
             }
             other => other,
         };
-        select_tag(provider, repository, kind).map_err(|error| error.to_string())
+        select_tag(provider, repository, kind).map_err(provider_error)
     }
 
     fn local(
@@ -133,7 +266,7 @@ impl ProjectSource {
         name: &str,
         declaration: &Value,
         parent: Option<&Value>,
-    ) -> Result<Node, String> {
+    ) -> Result<Node, GraphError> {
         let raw = declaration
             .get("path")
             .and_then(Value::as_str)
@@ -144,6 +277,7 @@ impl ProjectSource {
             host: None,
             path: None,
             release: None,
+            pinned: false,
         };
         self.details.insert(name.into(), detail);
         if parent.is_some_and(|parent| {
@@ -208,7 +342,7 @@ impl GraphSource for ProjectSource {
         declaration: &Value,
         selected_tag: Option<&str>,
         parent: Option<&Value>,
-    ) -> Result<Node, String> {
+    ) -> Result<Node, GraphError> {
         let object = declaration
             .as_object()
             .ok_or("invalid declaration: expected a JSON object")?;
@@ -232,14 +366,15 @@ impl GraphSource for ProjectSource {
                     host: host.map(str::to_owned),
                     path: None,
                     release: None,
+                    pinned: false,
                 },
             );
-            match gitlab_compatibility(self.runtime_version.as_deref())
-                .map_err(|error| error.to_string())?
-            {
+            match gitlab_compatibility(self.runtime_version.as_deref()).map_err(provider_error)? {
                 GitLabCompatibility::Supported => {}
                 GitLabCompatibility::Warning(warning) => self.warnings.push(warning),
-                GitLabCompatibility::Unsupported(reason) => return Err(reason),
+                GitLabCompatibility::Unsupported(reason) => {
+                    return Err(GraphError::incomplete(reason))
+                }
             }
             let base = host
                 .unwrap_or("https://gitlab.com")
@@ -247,8 +382,17 @@ impl GraphSource for ProjectSource {
                 .to_string();
             if !self.gitlab.contains_key(&base) {
                 let client = GitLabProvider::new(host, self.gitlab_token.clone(), self.offline)
-                    .map_err(|error| error.to_string())?;
+                    .map_err(provider_error)?;
                 self.gitlab.insert(base.clone(), Box::new(client));
+            }
+            if let Some(pin) =
+                self.matching_pin(name, declaration, repository, host, true, selected_tag)
+            {
+                self.details.get_mut(name).expect("detail exists").pinned = true;
+                return Ok(Node {
+                    tag: Some(pin.tag),
+                    children: Map::new(),
+                });
             }
             let provider = self.gitlab.get(&base).expect("provider exists");
             let tag = self.select(
@@ -260,8 +404,8 @@ impl GraphSource for ProjectSource {
             )?;
             let release = provider
                 .release_by_tag(repository, &tag)
-                .map_err(|error| error.to_string())?;
-            gitlab_asset(&release).map_err(|error| error.to_string())?;
+                .map_err(provider_error)?;
+            gitlab_asset(&release).map_err(provider_error)?;
             self.details.get_mut(name).expect("detail exists").release = Some(release);
             return Ok(Node {
                 tag: Some(tag),
@@ -284,8 +428,22 @@ impl GraphSource for ProjectSource {
                     host: None,
                     path: None,
                     release: None,
+                    pinned: false,
                 },
             );
+            if let Some(pin) =
+                self.matching_pin(name, declaration, repository, None, false, selected_tag)
+            {
+                let children = pin
+                    .dependencies
+                    .and_then(|value| value.as_object().cloned())
+                    .ok_or("missing pinned dependency metadata")?;
+                self.details.get_mut(name).expect("detail exists").pinned = true;
+                return Ok(Node {
+                    tag: Some(pin.tag),
+                    children,
+                });
+            }
             let tag = self.select(
                 self.github.as_ref(),
                 repository,
@@ -296,12 +454,12 @@ impl GraphSource for ProjectSource {
             let release = self
                 .github
                 .release_by_tag(repository, &tag)
-                .map_err(|error| error.to_string())?;
-            github_asset(repository, &release).map_err(|error| error.to_string())?;
+                .map_err(provider_error)?;
+            github_asset(repository, &release).map_err(provider_error)?;
             let children = self
                 .github
                 .child_dependencies(repository, &tag)
-                .map_err(|error| error.to_string())?
+                .map_err(provider_error)?
                 .unwrap_or_default();
             self.details.get_mut(name).expect("detail exists").release = Some(release);
             return Ok(Node {
@@ -312,25 +470,47 @@ impl GraphSource for ProjectSource {
         self.local(name, declaration, parent)
     }
 
-    fn releases(&mut self, repository: &str) -> Result<Vec<String>, String> {
+    fn releases(
+        &mut self,
+        name: &str,
+        repository: &str,
+        declarations: &[Value],
+    ) -> Result<Vec<String>, GraphError> {
+        if let Some(first) = declarations.first() {
+            if let Some(pin) = self.matching_pin(name, first, repository, None, false, None) {
+                if declarations.iter().all(|declaration| {
+                    !matches!(
+                        classify_for_provider(declaration, false),
+                        Ok(DeclarationKind::Latest)
+                    ) && self.declaration_allows(&pin.tag, declaration, false)
+                }) {
+                    return Ok(vec![pin.tag]);
+                }
+            }
+        }
         self.github
             .releases(repository)
-            .map_err(|error| error.to_string())?
+            .map_err(provider_error)?
             .iter()
             .map(|release| {
                 release
                     .get("tag_name")
                     .and_then(Value::as_str)
                     .map(str::to_owned)
-                    .ok_or("release missing tag_name".to_string())
+                    .ok_or_else(|| GraphError::fatal("release missing tag_name"))
             })
             .collect()
     }
 
-    fn latest(&mut self, repository: &str) -> Result<String, String> {
+    fn latest(
+        &mut self,
+        _name: &str,
+        repository: &str,
+        _declarations: &[Value],
+    ) -> Result<String, GraphError> {
         self.github
             .latest_release(repository)
-            .map_err(|error| error.to_string())?
+            .map_err(provider_error)?
             .get("tag_name")
             .and_then(Value::as_str)
             .map(str::to_owned)
@@ -436,6 +616,7 @@ mod tests {
             .error
             .as_ref()
             .unwrap()
+            .message
             .contains("no b.zip asset"));
         assert!(!package.join("Components").exists());
     }
@@ -503,6 +684,7 @@ mod tests {
             .error
             .as_ref()
             .unwrap()
+            .message
             .contains("does not load"));
         assert!(source.details["local"].path.is_none());
         assert!(source

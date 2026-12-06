@@ -29,6 +29,10 @@ pub enum ProviderError {
     #[error("no matching release")]
     NoMatchingRelease,
     #[error("{0}")]
+    MissingAsset(String),
+    #[error("{0}")]
+    InvalidManifest(String),
+    #[error("{0}")]
     Invalid(String),
 }
 
@@ -450,16 +454,17 @@ impl Provider for GitHubProvider {
             result => result?,
         };
         let data = data.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&data);
-        let manifest: Value = serde_json::from_slice(data)
-            .map_err(|error| ProviderError::Invalid(format!("invalid child manifest: {error}")))?;
-        let object = manifest
-            .as_object()
-            .ok_or_else(|| ProviderError::Invalid("child manifest must be an object".into()))?;
+        let manifest: Value = serde_json::from_slice(data).map_err(|error| {
+            ProviderError::InvalidManifest(format!("invalid child manifest: {error}"))
+        })?;
+        let object = manifest.as_object().ok_or_else(|| {
+            ProviderError::InvalidManifest("child manifest must be an object".into())
+        })?;
         match object.get("dependencies") {
             None => Ok(None),
             Some(Value::Object(dependencies)) if dependencies.is_empty() => Ok(None),
             Some(Value::Object(dependencies)) => Ok(Some(dependencies.clone())),
-            Some(_) => Err(ProviderError::Invalid(
+            Some(_) => Err(ProviderError::InvalidManifest(
                 "child dependencies must be an object".into(),
             )),
         }
@@ -528,7 +533,7 @@ pub fn github_asset<'a>(repository: &str, release: &'a Value) -> Result<&'a Valu
                 .iter()
                 .find(|asset| asset.get("name").and_then(Value::as_str) == Some(expected.as_str()))
         })
-        .ok_or_else(|| ProviderError::Invalid(format!("release has no {expected} asset")))
+        .ok_or_else(|| ProviderError::MissingAsset(format!("release has no {expected} asset")))
 }
 
 pub struct GitLabProvider {
@@ -654,7 +659,7 @@ pub fn gitlab_asset(release: &Value) -> Result<&Value, ProviderError> {
         .get("assets")
         .and_then(Value::as_array)
         .and_then(|assets| assets.first())
-        .ok_or_else(|| ProviderError::Invalid("GitLab release has no asset link".into()))
+        .ok_or_else(|| ProviderError::MissingAsset("GitLab release has no asset link".into()))
 }
 
 #[derive(Debug, PartialEq, Eq)]

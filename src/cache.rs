@@ -140,8 +140,16 @@ impl Cache {
         let digest = sha256(bytes);
         let target = self.archive(&digest)?;
         if target.exists() {
-            self.verify_path(&target, &digest)?;
-            return Ok(digest);
+            match self.verify_path(&target, &digest) {
+                Ok(()) => return Ok(digest),
+                Err(CacheError::Integrity)
+                    if fs::symlink_metadata(&target)
+                        .is_ok_and(|metadata| metadata.file_type().is_file()) =>
+                {
+                    fs::remove_file(&target).map_err(|error| CacheError::Io(error.to_string()))?;
+                }
+                Err(error) => return Err(error),
+            }
         }
         let mut file = tempfile::NamedTempFile::new_in(self.root.join("archives"))
             .map_err(|error| CacheError::Io(error.to_string()))?;
@@ -174,6 +182,11 @@ impl Cache {
     /// Re-hash every read; a filename alone is not evidence of integrity.
     pub fn read(&self, digest: &str) -> Result<Vec<u8>, CacheError> {
         let _lock = self.lock()?;
+        self.read_without_writes(digest)
+    }
+
+    /// Validate a cached archive without creating a lock or changing the cache.
+    pub fn read_without_writes(&self, digest: &str) -> Result<Vec<u8>, CacheError> {
         let path = self.archive(digest)?;
         self.verify_path(&path, digest)?;
         let file = File::open(&path).map_err(|error| CacheError::Io(error.to_string()))?;

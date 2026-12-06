@@ -27,6 +27,8 @@ pub struct ReceiptComponent {
     pub tag: String,
     #[serde(default)]
     pub declaration: Option<Value>,
+    #[serde(default)]
+    pub dependencies: Option<Value>,
     pub archiveSha256: String,
     pub archiveSize: u64,
     pub installedPath: String,
@@ -75,6 +77,10 @@ impl Receipt {
                 || !valid_sha256(&component.installedTreeSha256)
                 || !valid_sha256(&component.archiveSha256)
                 || !paths.insert(component.installedPath.to_lowercase())
+                || component
+                    .dependencies
+                    .as_ref()
+                    .is_some_and(|value| !value.is_object())
             {
                 return Err(ReceiptError::Invalid(
                     "invalid component ownership, path, or digest".into(),
@@ -139,7 +145,7 @@ pub fn safe_component_name(name: &str) -> bool {
     if name.is_empty()
         || name == "."
         || name == ".."
-        || name.contains(['/', '\\', ':'])
+        || name.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
         || name.ends_with(['.', ' '])
         || name.chars().any(|c| c.is_control())
         || name.to_ascii_lowercase().starts_with(".dependencies-cli")
@@ -277,6 +283,7 @@ mod tests {
             host: None,
             tag: "v1".into(),
             declaration: None,
+            dependencies: None,
             archiveSha256: "a".repeat(64),
             archiveSize: 1,
             installedPath: path.into(),

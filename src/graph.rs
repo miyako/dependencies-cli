@@ -4,6 +4,53 @@ use crate::resolver::{
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 
+#[derive(Debug, Clone)]
+pub struct GraphError {
+    pub code: &'static str,
+    pub message: String,
+    pub fatal: bool,
+}
+
+impl GraphError {
+    pub fn incomplete(message: impl Into<String>) -> Self {
+        Self {
+            code: "resolution_failed",
+            message: message.into(),
+            fatal: false,
+        }
+    }
+    pub fn fatal(message: impl Into<String>) -> Self {
+        Self {
+            code: "invalid_input",
+            message: message.into(),
+            fatal: true,
+        }
+    }
+
+    pub fn with_code(mut self, code: &'static str) -> Self {
+        self.code = code;
+        self
+    }
+}
+
+impl From<&str> for GraphError {
+    fn from(message: &str) -> Self {
+        Self::incomplete(message)
+    }
+}
+
+impl From<String> for GraphError {
+    fn from(message: String) -> Self {
+        Self::incomplete(message)
+    }
+}
+
+impl std::fmt::Display for GraphError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
 /// Supplies already-normalised dependency declarations and release data.
 /// Implementations must not install or download archives.
 pub trait GraphSource {
@@ -14,9 +61,19 @@ pub trait GraphSource {
         declaration: &Value,
         selected_tag: Option<&str>,
         parent_declaration: Option<&Value>,
-    ) -> Result<Node, String>;
-    fn releases(&mut self, repository: &str) -> Result<Vec<String>, String>;
-    fn latest(&mut self, repository: &str) -> Result<String, String>;
+    ) -> Result<Node, GraphError>;
+    fn releases(
+        &mut self,
+        name: &str,
+        repository: &str,
+        declarations: &[Value],
+    ) -> Result<Vec<String>, GraphError>;
+    fn latest(
+        &mut self,
+        name: &str,
+        repository: &str,
+        declarations: &[Value],
+    ) -> Result<String, GraphError>;
 }
 
 #[derive(Debug, Clone)]
@@ -33,7 +90,7 @@ pub struct Entry {
     pub node: Node,
     pub conflict: Option<String>,
     pub disabled: bool,
-    pub error: Option<String>,
+    pub error: Option<GraphError>,
 }
 
 #[derive(Debug, Default)]
@@ -42,11 +99,11 @@ pub struct Graph {
     pub warnings: Vec<String>,
 }
 
-fn kind(spec: &Value, runtime_anchor: Option<&str>) -> Result<DeclarationKind, String> {
-    match classify(spec).map_err(|e| e.to_string())? {
+fn kind(spec: &Value, runtime_anchor: Option<&str>) -> Result<DeclarationKind, GraphError> {
+    match classify(spec).map_err(|e| GraphError::fatal(e.to_string()))? {
         DeclarationKind::Anchor(value) if value == "runtime" => runtime_anchor
             .map(|anchor| DeclarationKind::Anchor(anchor.to_string()))
-            .ok_or_else(|| "\"version\": \"4d\" needs the runtime version".into()),
+            .ok_or_else(|| GraphError::incomplete("\"version\": \"4d\" needs the runtime version")),
         other => Ok(other),
     }
 }
@@ -78,17 +135,17 @@ fn combined(
     name: &str,
     specs: &[Value],
     runtime_anchor: Option<&str>,
-) -> Result<(Option<String>, Option<String>), String> {
+) -> Result<(Option<String>, Option<String>), GraphError> {
     let repo = github(&specs[0])
-        .ok_or_else(|| format!("{name}: missing GitHub repository"))?
+        .ok_or_else(|| GraphError::incomplete(format!("{name}: missing GitHub repository")))?
         .trim_matches('/');
     if specs
         .iter()
         .any(|spec| github(spec).map(|r| r.trim_matches('/')) != Some(repo))
     {
-        return Err(format!(
+        return Err(GraphError::incomplete(format!(
             "{name}: secondary declarations name different repositories"
-        ));
+        )));
     }
     let mut releases: Option<Vec<String>> = None;
     let mut state = kind(&specs[0], runtime_anchor)?;
@@ -107,7 +164,7 @@ fn combined(
             allows(&state, tag)
         } else {
             if releases.is_none() {
-                releases = Some(source.releases(repo)?);
+                releases = Some(source.releases(name, repo, specs)?);
             }
             releases
                 .as_ref()
@@ -127,14 +184,14 @@ fn combined(
             continue;
         }
         if releases.is_none() {
-            releases = Some(source.releases(repo)?);
+            releases = Some(source.releases(name, repo, specs)?);
         }
         let constraints: Vec<_> = [&state, &other]
             .into_iter()
             .filter(|item| !matches!(item, DeclarationKind::Latest))
             .collect();
         let latest = if constraints.len() < 2 {
-            Some(source.latest(repo)?)
+            Some(source.latest(name, repo, specs)?)
         } else {
             None
         };
@@ -152,7 +209,7 @@ fn combined(
             DeclarationKind::Anchor(anchor) => Some(anchor),
             _ => None,
         }) {
-            anchor_pick(&pool, anchor).map_err(|e| e.to_string())?
+            anchor_pick(&pool, anchor).map_err(|e| GraphError::fatal(e.to_string()))?
         } else {
             highest_satisfying(&pool, &[Vec::new()]).or_else(|| pool.first().cloned())
         };
@@ -299,7 +356,7 @@ mod tests {
             declaration: &Value,
             selected_tag: Option<&str>,
             _parent_declaration: Option<&Value>,
-        ) -> Result<Node, String> {
+        ) -> Result<Node, GraphError> {
             let Some(repo) = github(declaration) else {
                 return Ok(Node {
                     tag: None,
@@ -333,13 +390,23 @@ mod tests {
                 tag: Some(tag),
             })
         }
-        fn releases(&mut self, repository: &str) -> Result<Vec<String>, String> {
+        fn releases(
+            &mut self,
+            _name: &str,
+            repository: &str,
+            _declarations: &[Value],
+        ) -> Result<Vec<String>, GraphError> {
             self.releases
                 .get(repository)
                 .cloned()
                 .ok_or_else(|| "not found".into())
         }
-        fn latest(&mut self, repository: &str) -> Result<String, String> {
+        fn latest(
+            &mut self,
+            _name: &str,
+            repository: &str,
+            _declarations: &[Value],
+        ) -> Result<String, GraphError> {
             self.releases
                 .get(repository)
                 .and_then(|v| v.last())

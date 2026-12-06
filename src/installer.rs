@@ -33,6 +33,8 @@ struct Journal {
     new_tree: String,
     old_receipt: Option<String>,
     new_receipt: String,
+    #[serde(default)]
+    no_receipt: bool,
 }
 
 pub struct Installer {
@@ -213,7 +215,34 @@ impl Installer {
         let old = stage.join("old");
         let new = stage.join("new");
         let receipt_hash = file_digest(&self.components.join(RECEIPT))?;
-        if receipt_hash.as_deref() == Some(journal.new_receipt.as_str()) {
+        let committed = if journal.no_receipt {
+            if receipt_hash != journal.old_receipt {
+                return Err(InstallError::Recovery(
+                    "receipt changed while the transaction was in progress".into(),
+                ));
+            }
+            match fs::symlink_metadata(stage.join("committed")) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => return Err(io(error)),
+                Ok(metadata) if metadata.file_type().is_file() && metadata.len() == 64 => {
+                    if fs::read_to_string(stage.join("committed")).map_err(io)? != journal.new_tree
+                    {
+                        return Err(InstallError::Recovery(
+                            "transaction commit marker does not match".into(),
+                        ));
+                    }
+                    true
+                }
+                Ok(_) => {
+                    return Err(InstallError::Recovery(
+                        "invalid transaction commit marker".into(),
+                    ))
+                }
+            }
+        } else {
+            receipt_hash.as_deref() == Some(journal.new_receipt.as_str())
+        };
+        if committed {
             if !regular_dir(&target) || tree(&target)? != journal.new_tree {
                 return Err(InstallError::Recovery(
                     "receipt committed but component has changed; backup preserved".into(),
@@ -276,9 +305,35 @@ impl Installer {
         name: &str,
         target_name: &str,
         archive: &[u8],
+        receipt: Receipt,
+        component: ReceiptComponent,
+        force: bool,
+    ) -> Result<(), InstallError> {
+        self.install_inner(name, target_name, archive, receipt, component, force, true)
+    }
+
+    pub fn install_without_receipt(
+        &self,
+        name: &str,
+        target_name: &str,
+        archive: &[u8],
+        receipt: Receipt,
+        component: ReceiptComponent,
+        force: bool,
+    ) -> Result<(), InstallError> {
+        self.install_inner(name, target_name, archive, receipt, component, force, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn install_inner(
+        &self,
+        name: &str,
+        target_name: &str,
+        archive: &[u8],
         mut receipt: Receipt,
         mut component: ReceiptComponent,
         force: bool,
+        write_receipt: bool,
     ) -> Result<(), InstallError> {
         let _lock = self.lock()?;
         self.recover_locked()?;
@@ -368,6 +423,7 @@ impl Installer {
             new_tree,
             old_receipt,
             new_receipt,
+            no_receipt: !write_receipt,
         };
         let journal_path = self.components.join(JOURNAL);
         let mut file = tempfile::NamedTempFile::new_in(&self.components).map_err(io)?;
@@ -401,8 +457,19 @@ impl Installer {
                     "receipt changed during installation".into(),
                 ));
             }
-            Receipt::write_atomic(&receipt_path, &receipt)
-                .map_err(|error| InstallError::Io(error.to_string()))?;
+            if write_receipt {
+                Receipt::write_atomic(&receipt_path, &receipt)
+                    .map_err(|error| InstallError::Io(error.to_string()))?;
+            } else {
+                let mut marker = tempfile::NamedTempFile::new_in(&stage_path).map_err(io)?;
+                marker
+                    .write_all(journal.new_tree.as_bytes())
+                    .and_then(|_| marker.as_file_mut().sync_all())
+                    .map_err(io)?;
+                marker
+                    .persist_noclobber(stage_path.join("committed"))
+                    .map_err(|error| io(error.error))?;
+            }
             Ok(())
         })();
         let recovery = self.recover_locked();
@@ -453,6 +520,7 @@ mod tests {
             host: None,
             tag: "v1".into(),
             declaration: None,
+            dependencies: None,
             archiveSha256: sha256(data),
             archiveSize: data.len() as u64,
             installedPath: String::new(),
@@ -552,6 +620,7 @@ mod tests {
             new_tree,
             old_receipt: None,
             new_receipt: "1".repeat(64),
+            no_receipt: false,
         };
         fs::write(
             temp.path().join(JOURNAL),
@@ -583,6 +652,7 @@ mod tests {
             new_tree: "1".repeat(64),
             old_receipt: None,
             new_receipt: "2".repeat(64),
+            no_receipt: false,
         };
         fs::write(
             temp.path().join(JOURNAL),
@@ -617,6 +687,7 @@ mod tests {
             new_tree: tree(&target).unwrap(),
             old_receipt: None,
             new_receipt: sha256(b"committed receipt bytes"),
+            no_receipt: false,
         };
         fs::write(
             temp.path().join(JOURNAL),
@@ -646,6 +717,7 @@ mod tests {
             new_tree: "1".repeat(64),
             old_receipt: Some("2".repeat(64)),
             new_receipt: "3".repeat(64),
+            no_receipt: false,
         };
         fs::write(
             temp.path().join(JOURNAL),
@@ -661,6 +733,45 @@ mod tests {
             fs::read(temp.path().join(RECEIPT)).unwrap(),
             b"external change"
         );
+    }
+
+    #[test]
+    fn no_receipt_recovery_uses_commit_marker_to_choose_rollback_or_commit() {
+        for committed in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let installer = Installer::new(temp.path()).unwrap();
+            let target = temp.path().join("c.4dbase");
+            let stage = temp.path().join(format!("{STAGE_PREFIX}test00"));
+            fs::create_dir(&stage).unwrap();
+            fs::create_dir(stage.join("old")).unwrap();
+            fs::write(stage.join("old/data"), b"old").unwrap();
+            fs::create_dir(&target).unwrap();
+            fs::write(target.join("data"), b"new").unwrap();
+            let journal = Journal {
+                schema_version: 1,
+                stage: stage.file_name().unwrap().to_str().unwrap().into(),
+                target: "c.4dbase".into(),
+                old_tree: Some(tree(&stage.join("old")).unwrap()),
+                new_tree: tree(&target).unwrap(),
+                old_receipt: None,
+                new_receipt: "1".repeat(64),
+                no_receipt: true,
+            };
+            fs::write(
+                temp.path().join(JOURNAL),
+                serde_json::to_vec(&journal).unwrap(),
+            )
+            .unwrap();
+            if committed {
+                fs::write(stage.join("committed"), &journal.new_tree).unwrap();
+            }
+            installer.recover().unwrap();
+            assert_eq!(
+                fs::read(target.join("data")).unwrap(),
+                if committed { b"new" } else { b"old" }
+            );
+            assert!(!temp.path().join(RECEIPT).exists());
+        }
     }
 
     #[test]
