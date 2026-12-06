@@ -19,12 +19,7 @@ fn incomplete_operations_fail_without_changing_components() {
     let component = project.path().join("Components/manual.4dbase");
     fs::create_dir_all(&component).unwrap();
     fs::write(component.join("data"), b"user data").unwrap();
-    for args in [
-        vec!["install", "--force"],
-        vec!["check", "--offline"],
-        vec!["list", "--resolved"],
-        vec!["verify"],
-    ] {
+    for args in [vec!["install", "--force"], vec!["verify"]] {
         let output = Command::new(env!("CARGO_BIN_EXE_dependencies-cli"))
             .args(args)
             .arg(project.path())
@@ -37,6 +32,30 @@ fn incomplete_operations_fail_without_changing_components() {
             .path()
             .join("Components/.dependencies-cli.json")
             .exists());
+    }
+}
+
+#[test]
+fn offline_check_reports_missing_metadata_without_changes() {
+    let project = project();
+    for args in [
+        vec!["check", "--offline", "--json"],
+        vec!["list", "--resolved", "--offline", "--json"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_dependencies-cli"))
+            .args(args)
+            .arg(project.path())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3));
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["complete"], false);
+        assert_eq!(report["incomplete"][0]["name"], "manual");
+        assert!(report["incomplete"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("offline"));
+        assert!(!project.path().join("Components").exists());
     }
 }
 
@@ -78,5 +97,27 @@ fn list_rejects_malformed_environment() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
+    assert!(!project.path().join("Components").exists());
+}
+
+#[test]
+fn offline_check_supports_local_components_and_no_fail_override() {
+    let project = project();
+    fs::write(project.path().join("Project/Sources/dependencies.json"),
+        r#"{"dependencies":{"local":{"path":"missing.4dbase"},"remote":{"github":"o/r","tag":"v1"}}}"#).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_dependencies-cli"))
+        .args(["check", "--offline", "--json", "--no-fail-on-incomplete"])
+        .arg(project.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["complete"], false);
+    assert_eq!(report["incomplete"].as_array().unwrap().len(), 1);
+    assert_eq!(report["incomplete"][0]["name"], "remote");
+    assert!(report["warnings"][0]
+        .as_str()
+        .unwrap()
+        .contains("local component not found"));
     assert!(!project.path().join("Components").exists());
 }

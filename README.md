@@ -14,18 +14,21 @@ dependencies-cli verify [OPTIONS] <PROJECT>
 dependencies-cli clean-cache [OPTIONS]
 ```
 
-Only `list` without `--resolved` currently reads the primary declarations and
-nearest environment overrides. It does not resolve dependencies; its JSON
-report sets `complete` to `false`.
+`list` reads the primary declarations and nearest environment overrides.
+`check` and `list --resolved` resolve remote and local dependency metadata
+without downloading archives or writing project files. `list` without
+`--resolved` does not resolve dependencies; its JSON report sets `complete`
+to `false`. Offline pins and metadata are not implemented, so offline checks
+report remote dependencies as incomplete.
 
-All other commands, including the default `install`, deliberately fail without
-changing project files. GitHub/GitLab resolution, transactional installation,
-offline caching, receipt verification, release workflows, and real tool4d
-compatibility are not complete. The archive, provider and receipt modules are
-experimental and must not be used as a production installer.
+Other commands, including the default `install`, deliberately fail without
+changing project files. Transactional installation, offline caching, receipt
+verification, release workflows, full parity, and real tool4d compatibility
+are not complete. The archive, provider and receipt modules are experimental
+and must not be used as a production installer.
 
-An in-memory graph core covers a subset of the reference's precedence,
-conflict and cycle behavior. It is not connected to the CLI.
+The graph core covers a subset of the reference's precedence, conflict and
+cycle behavior; full differential testing remains outstanding.
 
 The experimental provider transport rejects non-public destinations and pins
 validated DNS results to prevent redirects from reaching private addresses. It

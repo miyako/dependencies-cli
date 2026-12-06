@@ -7,11 +7,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 /// Supplies already-normalised dependency declarations and release data.
 /// Implementations must not install or download archives.
 pub trait GraphSource {
+    fn begin_pass(&mut self) {}
     fn resolve(
         &mut self,
         name: &str,
         declaration: &Value,
         selected_tag: Option<&str>,
+        parent_declaration: Option<&Value>,
     ) -> Result<Node, String>;
     fn releases(&mut self, repository: &str) -> Result<Vec<String>, String>;
     fn latest(&mut self, repository: &str) -> Result<String, String>;
@@ -31,6 +33,7 @@ pub struct Entry {
     pub node: Node,
     pub conflict: Option<String>,
     pub disabled: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -170,6 +173,7 @@ pub fn resolve(
 ) -> Result<Graph, String> {
     let mut combinations: HashMap<String, Vec<Value>> = HashMap::new();
     for _ in 0..64 {
+        source.begin_pass();
         let mut graph = Graph::default();
         let mut positions = HashMap::<String, usize>::new();
         let mut declarers = HashMap::<String, Vec<String>>::new();
@@ -179,10 +183,10 @@ pub fn resolve(
             .collect();
         let mut restart = false;
         while let Some((name, spec, is_primary, parent)) = queue.pop_front() {
-            if let Some(parent) = parent {
+            if let Some(parent) = &parent {
                 let parents = declarers.entry(name.clone()).or_default();
-                if !parents.contains(&parent) {
-                    parents.push(parent);
+                if !parents.contains(parent) {
+                    parents.push(parent.clone());
                 }
             }
             if let Some(&index) = positions.get(&name) {
@@ -209,17 +213,37 @@ pub fn resolve(
                 }
                 continue;
             }
-            let (declaration, selected, conflict) = if !is_primary {
+            let (declaration, selected, conflict, combine_error) = if !is_primary {
                 if let Some(specs) = combinations.get(&name) {
-                    let (tag, conflict) = combined(source, &name, specs, runtime_anchor)?;
-                    (specs[0].clone(), tag, conflict)
+                    match combined(source, &name, specs, runtime_anchor) {
+                        Ok((tag, conflict)) => (specs[0].clone(), tag, conflict, None),
+                        Err(error) => (specs[0].clone(), None, None, Some(error)),
+                    }
                 } else {
-                    (spec, None, None)
+                    (spec, None, None, None)
                 }
             } else {
-                (spec, None, None)
+                (spec, None, None, None)
             };
-            let node = source.resolve(&name, &declaration, selected.as_deref())?;
+            let parent_declaration = parent
+                .as_ref()
+                .and_then(|parent| positions.get(parent))
+                .map(|index| &graph.entries[*index].declaration);
+            let resolved = if let Some(error) = combine_error {
+                Err(error)
+            } else {
+                source.resolve(&name, &declaration, selected.as_deref(), parent_declaration)
+            };
+            let (node, error) = match resolved {
+                Ok(node) => (node, None),
+                Err(error) => (
+                    Node {
+                        tag: None,
+                        children: Map::new(),
+                    },
+                    Some(error),
+                ),
+            };
             for (child, child_spec) in &node.children {
                 queue.push_back((child.clone(), child_spec.clone(), false, Some(name.clone())));
             }
@@ -231,6 +255,7 @@ pub fn resolve(
                 node,
                 conflict,
                 disabled: false,
+                error,
             });
         }
         if restart {
@@ -273,6 +298,7 @@ mod tests {
             _name: &str,
             declaration: &Value,
             selected_tag: Option<&str>,
+            _parent_declaration: Option<&Value>,
         ) -> Result<Node, String> {
             let Some(repo) = github(declaration) else {
                 return Ok(Node {

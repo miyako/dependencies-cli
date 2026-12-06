@@ -1,5 +1,10 @@
 use clap::{Parser, Subcommand};
-use dependencies_cli::manifest::{find_environment, load_manifest, locate_project};
+use dependencies_cli::{
+    graph,
+    manifest::locate_project,
+    project::{declarations, ProjectSource},
+    resolver::runtime_anchor,
+};
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
 
@@ -27,6 +32,8 @@ struct Cli {
     gitlab_token: Option<String>,
     #[arg(long, global = true)]
     components: Option<PathBuf>,
+    #[arg(long, global = true)]
+    no_fail_on_incomplete: bool,
 }
 
 #[derive(Subcommand)]
@@ -55,11 +62,13 @@ enum Command {
 
 fn main() {
     let cli = Cli::parse();
-    let project = match &cli.command {
-        Some(Command::List {
-            project,
-            resolved: false,
-        }) => project.as_ref().or(cli.project.as_ref()),
+    let (project, resolve_graph, command) = match &cli.command {
+        Some(Command::List { project, resolved }) => {
+            (project.as_ref().or(cli.project.as_ref()), *resolved, "list")
+        }
+        Some(Command::Check { project }) => {
+            (project.as_ref().or(cli.project.as_ref()), true, "check")
+        }
         _ => {
             eprintln!("This operation is not implemented safely yet; no changes were made.");
             std::process::exit(1);
@@ -73,53 +82,95 @@ fn main() {
         eprintln!("{error}");
         std::process::exit(2);
     });
-    let manifest = package.join("Project/Sources/dependencies.json");
-    let mut declarations = load_manifest(&manifest).unwrap_or_else(|error| {
+    let declarations = declarations(&package).unwrap_or_else(|error| {
         eprintln!("{error}");
         std::process::exit(2);
     });
-    let environment = find_environment(&package);
-    let mut warnings = Vec::new();
-    if let Some(path) = &environment {
-        let entries = load_manifest(path).unwrap_or_else(|error| {
+    let mut warnings = declarations.warnings.clone();
+    let mut resolved = Map::<String, Value>::new();
+    let mut incomplete = Vec::new();
+    let dependencies: Vec<Value> = if resolve_graph {
+        let anchor = cli
+            .runtime_version
+            .as_deref()
+            .map(runtime_anchor)
+            .transpose()
+            .unwrap_or_else(|error| {
+                eprintln!("{error}");
+                std::process::exit(2);
+            });
+        let github_token = cli
+            .github_token
+            .or_else(|| std::env::var("DEPENDENCIES_GITHUB_TOKEN").ok());
+        let gitlab_token = cli
+            .gitlab_token
+            .or_else(|| std::env::var("DEPENDENCIES_GITLAB_TOKEN").ok());
+        let mut source = ProjectSource::new(
+            package.clone(),
+            &declarations,
+            cli.runtime_version.clone(),
+            github_token,
+            gitlab_token,
+            cli.offline,
+        );
+        let graph = graph::resolve(
+            &mut source,
+            &declarations.entries,
+            anchor.as_ref().map(|anchor| anchor.0.as_str()),
+        )
+        .unwrap_or_else(|error| {
             eprintln!("{error}");
-            std::process::exit(2);
+            std::process::exit(1);
         });
-        for (name, entry) in entries {
-            if let Some(declaration) = declarations.get_mut(&name) {
-                *declaration = if entry.is_string() {
-                    json!({"path": entry})
-                } else {
-                    entry
-                };
-            } else {
-                warnings.push(format!(
-                    "{name}: declared only in {}; 4D ignores it",
-                    path.display()
-                ));
+        warnings.extend(graph.warnings);
+        warnings.extend(source.warnings);
+        graph.entries.into_iter().map(|entry| {
+            let detail = source.details.get(&entry.name);
+            let provider = detail.map(|detail| detail.provider.as_str());
+            let repository = detail.and_then(|detail| detail.repository.as_deref());
+            let mut errors = Vec::new();
+            if let Some(error) = &entry.error {
+                errors.push(json!({"code":"resolution_failed","message":error}));
+                incomplete.push(json!({"name":entry.name,"reason":error,"declaration":entry.declaration}));
             }
-        }
-    }
-
-    let dependencies: Vec<Value> = declarations
-        .into_iter()
-        .map(|(name, declaration)| {
+            if let Some(conflict) = &entry.conflict {
+                errors.push(json!({"code":"dependency_conflict","message":conflict}));
+            }
+            if entry.disabled {
+                let reason = "not loaded by 4D because a secondary dependency has conflicting declarations";
+                errors.push(json!({"code":"dependency_conflict","errCode":21,"message":reason}));
+                incomplete.push(json!({"name":entry.name,"reason":reason,"declaration":entry.declaration}));
+            }
+            if entry.error.is_none() && !entry.disabled {
+                if let Some(tag) = &entry.node.tag { resolved.insert(entry.name.clone(), json!(tag)); }
+            }
+            let status = if entry.error.is_some() || entry.disabled { "incomplete" }
+                else if entry.conflict.is_some() { "conflict" }
+                else if provider == Some("local") { "local" } else { "resolved" };
+            json!({"name":entry.name,"provider":provider,"repository":repository,
+                "path":detail.and_then(|detail| detail.path.as_deref()),
+                "resolvedTag":entry.node.tag,"declaration":entry.declaration,
+                "primary":entry.primary,"status":status,"errors":errors})
+        }).collect()
+    } else {
+        declarations.entries.iter().map(|(name, declaration)| {
             json!({"name": name, "declaration": declaration, "primary": true, "status": "declared"})
-        })
-        .collect();
+        }).collect()
+    };
+    let complete = resolve_graph && incomplete.is_empty();
     let report = json!({
         "schemaVersion": 1,
-        "complete": false,
-        "command": "list",
+        "complete": complete,
+        "command": command,
         "package": package,
         "componentsDirectory": cli.components.unwrap_or_else(|| package.join("Components")),
         "runtime": {"name": cli.runtime.as_deref().unwrap_or("tool4d"), "version": cli.runtime_version},
         "offline": cli.offline,
         "updated": cli.update,
-        "environment4d": environment,
-        "resolved": Map::<String, Value>::new(),
+        "environment4d": declarations.environment,
+        "resolved": resolved,
         "dependencies": dependencies,
-        "incomplete": [],
+        "incomplete": incomplete,
         "warnings": warnings,
     });
     if cli.json {
@@ -141,6 +192,18 @@ fn main() {
         for warning in report["warnings"].as_array().expect("warnings array") {
             eprintln!("warning: {}", warning.as_str().unwrap_or(""));
         }
-        eprintln!("Declarations only; graph resolution is not implemented.");
+        if !resolve_graph {
+            eprintln!("Declarations only; use list --resolved to resolve the graph.");
+        }
+        for error in report["incomplete"].as_array().expect("incomplete array") {
+            eprintln!(
+                "{}: {}",
+                error["name"].as_str().unwrap_or(""),
+                error["reason"].as_str().unwrap_or("")
+            );
+        }
+    }
+    if resolve_graph && !complete && !cli.no_fail_on_incomplete {
+        std::process::exit(3);
     }
 }
