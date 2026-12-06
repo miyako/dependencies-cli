@@ -3,6 +3,8 @@
 Work in progress: macOS installation has been exercised with tool4d; Windows,
 Linux, and full reference parity are not yet validated. Do not use this
 experimental tool to prepare production projects.
+Do not install into directories writable by untrusted processes: concurrent
+replacement of ancestor directories is not yet fully guarded.
 
 ## Commands
 
@@ -72,6 +74,9 @@ bump PR without publishing. `release.yml` requires the tag to match
 `Cargo.toml`, all build/smoke jobs to pass, and Apple notarization and
 verification before creating a release. The token-using tool4d smoke job is
 skipped for pull requests from forks; release runs do not skip it.
+The release also checks that non-macOS installation works without the
+experimental flag. Until the remaining layout evidence permits removing that
+gate, release publication intentionally remains blocked.
 
 Configure these Actions secrets before releasing:
 

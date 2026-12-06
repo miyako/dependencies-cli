@@ -88,10 +88,19 @@ impl Cache {
                 "cache marker must be a regular file".into(),
             ));
         }
-        let marker: Value = serde_json::from_slice(
-            &fs::read(&marker).map_err(|error| CacheError::Io(error.to_string()))?,
-        )
-        .map_err(|error| CacheError::Invalid(error.to_string()))?;
+        let file = crate::safe_fs::open_regular(&marker)
+            .map_err(|error| CacheError::Io(error.to_string()))?;
+        let mut bytes = Vec::new();
+        file.take(4097)
+            .read_to_end(&mut bytes)
+            .map_err(|error| CacheError::Io(error.to_string()))?;
+        if bytes.len() > 4096 {
+            return Err(CacheError::Invalid(
+                "cache marker exceeds size limit".into(),
+            ));
+        }
+        let marker: Value = serde_json::from_slice(&bytes)
+            .map_err(|error| CacheError::Invalid(error.to_string()))?;
         if marker["schemaVersion"] != 1 {
             return Err(CacheError::Invalid("unsupported cache marker".into()));
         }
@@ -113,13 +122,8 @@ impl Cache {
                 "cache lock must be a regular file".into(),
             ));
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .map_err(|error| CacheError::Io(error.to_string()))?;
+        let file =
+            crate::safe_fs::open_lock(&path).map_err(|error| CacheError::Io(error.to_string()))?;
         file.lock_exclusive()
             .map_err(|error| CacheError::Io(error.to_string()))?;
         Ok(file)
@@ -189,7 +193,8 @@ impl Cache {
     pub fn read_without_writes(&self, digest: &str) -> Result<Vec<u8>, CacheError> {
         let path = self.archive(digest)?;
         self.verify_path(&path, digest)?;
-        let file = File::open(&path).map_err(|error| CacheError::Io(error.to_string()))?;
+        let file = crate::safe_fs::open_regular(&path)
+            .map_err(|error| CacheError::Io(error.to_string()))?;
         let mut bytes = Vec::new();
         file.take(MAX_ARCHIVE + 1)
             .read_to_end(&mut bytes)

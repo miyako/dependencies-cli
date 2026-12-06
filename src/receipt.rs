@@ -1,11 +1,13 @@
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
 use thiserror::Error;
+
+const MAX_RECEIPT: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[allow(non_snake_case)]
@@ -49,14 +51,23 @@ pub enum ReceiptError {
 
 impl Receipt {
     pub fn load(path: &Path) -> Result<Self, ReceiptError> {
-        let metadata =
-            fs::symlink_metadata(path).map_err(|e| ReceiptError::Invalid(e.to_string()))?;
-        if !metadata.file_type().is_file() {
-            return Err(ReceiptError::Invalid(
-                "receipt must be a regular file".into(),
-            ));
+        let file =
+            crate::safe_fs::open_regular(path).map_err(|e| ReceiptError::Invalid(e.to_string()))?;
+        if file
+            .metadata()
+            .map_err(|e| ReceiptError::Invalid(e.to_string()))?
+            .len()
+            > MAX_RECEIPT
+        {
+            return Err(ReceiptError::Invalid("receipt exceeds size limit".into()));
         }
-        let text = fs::read_to_string(path).map_err(|e| ReceiptError::Invalid(e.to_string()))?;
+        let mut text = String::new();
+        file.take(MAX_RECEIPT + 1)
+            .read_to_string(&mut text)
+            .map_err(|e| ReceiptError::Invalid(e.to_string()))?;
+        if text.len() as u64 > MAX_RECEIPT {
+            return Err(ReceiptError::Invalid("receipt exceeds size limit".into()));
+        }
         let receipt: Receipt =
             serde_json::from_str(&text).map_err(|e| ReceiptError::Invalid(e.to_string()))?;
         if receipt.schemaVersion != 1 {
@@ -96,6 +107,9 @@ impl Receipt {
         }
         let data =
             serde_json::to_vec_pretty(receipt).map_err(|e| ReceiptError::Invalid(e.to_string()))?;
+        if data.len() as u64 > MAX_RECEIPT {
+            return Err(ReceiptError::Invalid("receipt exceeds size limit".into()));
+        }
         let mut temp =
             tempfile::NamedTempFile::new_in(path.parent().unwrap_or_else(|| Path::new(".")))
                 .map_err(|e| ReceiptError::Io(e.to_string()))?;
@@ -152,6 +166,10 @@ fn valid_sha256(value: &str) -> bool {
 
 pub fn tree_sha256(root: &Path) -> Result<String, String> {
     fn walk(root: &Path, path: &Path, out: &mut Sha256) -> Result<(), String> {
+        let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+        if !metadata.file_type().is_dir() {
+            return Err("component directory must not be a symlink".into());
+        }
         let mut entries: Vec<_> = fs::read_dir(path)
             .map_err(|e| e.to_string())?
             .collect::<Result<_, _>>()
@@ -173,8 +191,10 @@ pub fn tree_sha256(root: &Path) -> Result<String, String> {
                 walk(root, &entry_path, out)?;
             } else if file_type.is_file() {
                 out.update(b"F");
+                let mut file =
+                    crate::safe_fs::open_regular(&entry_path).map_err(|e| e.to_string())?;
+                let metadata = file.metadata().map_err(|e| e.to_string())?;
                 out.update(metadata.len().to_be_bytes());
-                let mut file = File::open(&entry_path).map_err(|e| e.to_string())?;
                 let mut buffer = [0; 65536];
                 loop {
                     let count = file.read(&mut buffer).map_err(|e| e.to_string())?;
@@ -187,10 +207,6 @@ pub fn tree_sha256(root: &Path) -> Result<String, String> {
                 return Err(format!("unsupported component file type: {rel}"));
             }
         }
-        let metadata = fs::symlink_metadata(root).map_err(|e| e.to_string())?;
-        if !metadata.file_type().is_dir() {
-            return Err("component root must be a directory, not a symlink".into());
-        }
         Ok(())
     }
     let mut hasher = Sha256::new();
@@ -198,38 +214,10 @@ pub fn tree_sha256(root: &Path) -> Result<String, String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-pub fn clean_cache(cache: &Path, dry_run: bool, yes: bool) -> Result<Value, ReceiptError> {
-    if !cache.exists() {
-        return Ok(
-            json!({"schemaVersion":1,"command":"clean-cache","removed":[],"dryRun":dry_run}),
-        );
-    }
-    if !dry_run && !yes {
-        return Err(ReceiptError::Invalid(
-            "destructive cache cleanup requires --yes".to_string(),
-        ));
-    }
-    let mut removed = Vec::new();
-    for entry in fs::read_dir(cache)
-        .map_err(|e| ReceiptError::Io(e.to_string()))?
-        .flatten()
-    {
-        let path = entry.path();
-        if !dry_run {
-            if path.is_dir() {
-                fs::remove_dir_all(&path).map_err(|e| ReceiptError::Io(e.to_string()))?;
-            } else {
-                fs::remove_file(&path).map_err(|e| ReceiptError::Io(e.to_string()))?;
-            }
-        }
-        removed.push(path.display().to_string());
-    }
-    Ok(json!({"schemaVersion":1,"command":"clean-cache","removed":removed,"dryRun":dry_run}))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn sample_receipt() -> Receipt {
         Receipt {
@@ -249,15 +237,6 @@ mod tests {
         Receipt::write_atomic(&path, &receipt).unwrap();
         let loaded = Receipt::load(&path).unwrap();
         assert_eq!(loaded.schemaVersion, 1);
-    }
-
-    #[test]
-    fn clean_cache_dry_run_never_deletes() {
-        let temp = tempfile::tempdir().unwrap();
-        fs::write(temp.path().join("archive.zip"), b"x").unwrap();
-        let report = clean_cache(temp.path(), true, false).unwrap();
-        assert!(temp.path().join("archive.zip").is_file());
-        assert_eq!(report["dryRun"], true);
     }
 
     fn component(path: &str, digest: &str) -> ReceiptComponent {
@@ -328,5 +307,18 @@ mod tests {
         assert!(tree_sha256(&component).is_err());
         symlink(&component, temp.path().join("root-link")).unwrap();
         assert!(tree_sha256(&temp.path().join("root-link")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn receipt_loader_rejects_symlink() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let receipt = temp.path().join("receipt");
+        Receipt::write_atomic(&receipt, &sample_receipt()).unwrap();
+        let link = temp.path().join("link");
+        symlink(&receipt, &link).unwrap();
+        assert!(Receipt::load(&link).is_err());
+        assert!(Receipt::load(&receipt).is_ok());
     }
 }

@@ -2,8 +2,8 @@ use crate::archive::{safe_extract, sha256, sha256_file};
 use crate::receipt::{safe_component_name, tree_sha256, Receipt, ReceiptComponent};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -157,13 +157,7 @@ impl Installer {
                 "installation lock is not a regular file".into(),
             ));
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .map_err(io)?;
+        let file = crate::safe_fs::open_lock(&path).map_err(io)?;
         file.lock_exclusive().map_err(io)?;
         Ok(file)
     }
@@ -178,10 +172,14 @@ impl Installer {
         let Some(_) = file_digest(&journal_path)? else {
             return Ok(());
         };
-        if fs::metadata(&journal_path).map_err(io)?.len() > 64 * 1024 {
+        let file = crate::safe_fs::open_regular(&journal_path).map_err(io)?;
+        let mut bytes = Vec::new();
+        file.take(64 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(io)?;
+        if bytes.len() > 64 * 1024 {
             return Err(InstallError::Recovery("journal too large".into()));
         }
-        let bytes = fs::read(&journal_path).map_err(io)?;
         let journal: Journal = serde_json::from_slice(&bytes)
             .map_err(|error| InstallError::Recovery(error.to_string()))?;
         if journal.schema_version != 1
@@ -225,8 +223,13 @@ impl Installer {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
                 Err(error) => return Err(io(error)),
                 Ok(metadata) if metadata.file_type().is_file() && metadata.len() == 64 => {
-                    if fs::read_to_string(stage.join("committed")).map_err(io)? != journal.new_tree
-                    {
+                    let mut marker = String::new();
+                    crate::safe_fs::open_regular(&stage.join("committed"))
+                        .map_err(io)?
+                        .take(65)
+                        .read_to_string(&mut marker)
+                        .map_err(io)?;
+                    if marker != journal.new_tree {
                         return Err(InstallError::Recovery(
                             "transaction commit marker does not match".into(),
                         ));

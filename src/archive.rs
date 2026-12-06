@@ -1,6 +1,6 @@
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -58,7 +58,8 @@ pub fn portable_path_component(name: &str) -> bool {
 }
 
 pub fn sha256_file(path: &Path) -> Result<String, ArchiveError> {
-    let mut file = File::open(path).map_err(|e| ArchiveError::Io(e.to_string()))?;
+    let mut file =
+        crate::safe_fs::open_regular(path).map_err(|e| ArchiveError::Io(e.to_string()))?;
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 1024 * 1024];
     loop {
@@ -115,7 +116,9 @@ pub fn package_form(root: &Path) -> bool {
 }
 
 pub fn safe_extract(archive: &Path, dest: &Path) -> Result<PathBuf, ArchiveError> {
-    if archive
+    let file =
+        crate::safe_fs::open_regular(archive).map_err(|e| ArchiveError::Io(e.to_string()))?;
+    if file
         .metadata()
         .map_err(|e| ArchiveError::Io(e.to_string()))?
         .len()
@@ -124,7 +127,6 @@ pub fn safe_extract(archive: &Path, dest: &Path) -> Result<PathBuf, ArchiveError
         return Err(ArchiveError::TooLarge);
     }
     fs::create_dir(dest).map_err(|e| ArchiveError::Io(e.to_string()))?;
-    let file = File::open(archive).map_err(|e| ArchiveError::Io(e.to_string()))?;
     let mut zip = ZipArchive::new(file).map_err(|e| ArchiveError::Malformed(e.to_string()))?;
     if zip.len() > MAX_ENTRIES {
         return Err(ArchiveError::TooLarge);
@@ -329,5 +331,22 @@ mod tests {
         .unwrap();
         fs::create_dir(temp.path().join("extract")).unwrap();
         assert!(safe_extract(&archive, &temp.path().join("extract")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlinked_archive() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("archive.zip");
+        fs::write(
+            &archive,
+            zip_bytes(&[("c.4dbase/Project/c.4DProject", b"{}")]),
+        )
+        .unwrap();
+        let link = temp.path().join("archive-link.zip");
+        symlink(&archive, &link).unwrap();
+        assert!(safe_extract(&link, &temp.path().join("extract")).is_err());
+        assert!(!temp.path().join("extract").exists());
     }
 }

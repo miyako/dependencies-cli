@@ -84,6 +84,14 @@ fn is_dry_run(cli: &Cli) -> bool {
         )
 }
 
+fn components_path(package: &Path, override_path: Option<&Path>) -> std::io::Result<PathBuf> {
+    match override_path {
+        None => Ok(package.join("Components")),
+        Some(path) if path.is_absolute() => Ok(path.to_path_buf()),
+        Some(path) => Ok(std::env::current_dir()?.join(path)),
+    }
+}
+
 fn abort(cli: &Cli, status: i32, code: &str, message: impl std::fmt::Display) -> ! {
     let command = match &cli.command {
         Some(Command::Install { .. }) | None => {
@@ -342,10 +350,8 @@ fn main() {
             });
         let package = locate_project(project)
             .unwrap_or_else(|error| abort(&cli, 2, "project_not_found", error));
-        let components = cli
-            .components
-            .clone()
-            .unwrap_or_else(|| package.join("Components"));
+        let components = components_path(&package, cli.components.as_deref())
+            .unwrap_or_else(|error| abort(&cli, 1, "filesystem_error", error));
         let failures =
             if std::fs::symlink_metadata(components.join(".dependencies-cli.transaction.json"))
                 .is_ok()
@@ -460,10 +466,8 @@ fn main() {
     if installing && !cfg!(target_os = "macos") && !cli.experimental_components_layout {
         abort(&cli, 2, "platform_not_validated", "Components installation layout is not yet validated on this platform; pass --experimental-components-layout only for testing.");
     }
-    let components = cli
-        .components
-        .clone()
-        .unwrap_or_else(|| package.join("Components"));
+    let components = components_path(&package, cli.components.as_deref())
+        .unwrap_or_else(|error| abort(&cli, 1, "filesystem_error", error));
     match std::fs::symlink_metadata(&components) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => abort(&cli, 1, "filesystem_error", format!("Components: {error}")),

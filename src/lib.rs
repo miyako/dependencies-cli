@@ -8,3 +8,4 @@ pub mod project;
 pub mod provider;
 pub mod receipt;
 pub mod resolver;
+mod safe_fs;
