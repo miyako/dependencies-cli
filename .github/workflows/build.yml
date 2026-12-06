@@ -92,6 +92,9 @@ jobs:
         run: |
           cargo build --locked --release --target "${{ matrix.target }}"
           "target/${{ matrix.target }}/release/${{ matrix.executable }}" --version
+      - name: Test Windows filesystem and CLI behavior
+        if: startsWith(matrix.id, 'windows-')
+        run: cargo test --workspace --all-targets --all-features --locked --target "${{ matrix.target }}"
       - name: Verify static Linux executable
         if: startsWith(matrix.id, 'linux-')
         run: |

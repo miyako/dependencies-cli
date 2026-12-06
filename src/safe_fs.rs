@@ -304,11 +304,18 @@ pub(crate) fn rename_noreplace(
     use cap_std::fs::OpenOptionsExt;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FileRenameInfo, SetFileInformationByHandle, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE,
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FileRenameInformation, NtSetInformationFile, FILE_RENAME_INFORMATION,
     };
+    use windows_sys::Win32::Foundation::{
+        RtlNtStatusToDosError, STATUS_PENDING, WAIT_FAILED, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    use windows_sys::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
     const DELETE_ACCESS: u32 = 0x0001_0000;
     const READ_ATTRIBUTES: u32 = 0x80;
     const ADD_FILE: u32 = 0x02;
@@ -319,7 +326,7 @@ pub(crate) fn rename_noreplace(
         .read(true)
         .follow(FollowSymlinks::No)
         .maybe_dir(true)
-        .access_mode(DELETE_ACCESS | READ_ATTRIBUTES)
+        .access_mode(DELETE_ACCESS | READ_ATTRIBUTES | SYNCHRONIZE_ACCESS)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
     let source_file = source_dir.open_with(source, &options)?;
@@ -341,29 +348,50 @@ pub(crate) fn rename_noreplace(
         .len()
         .checked_mul(2)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "target name too long"))?;
-    let size = std::mem::offset_of!(FILE_RENAME_INFO, FileName)
+    let size = std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName)
         .checked_add(byte_len)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "target name too long"))?
-        .max(std::mem::size_of::<FILE_RENAME_INFO>());
+        .max(std::mem::size_of::<FILE_RENAME_INFORMATION>());
     let mut buffer = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
-    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
     // The aligned buffer includes the variable-length UTF-16 name, and both handles outlive the call.
     unsafe {
         (*info).Anonymous.ReplaceIfExists = false;
         (*info).RootDirectory = target_handle.as_raw_handle().cast();
         (*info).FileNameLength = u32::try_from(byte_len).map_err(io::Error::other)?;
-        std::ptr::copy_nonoverlapping(wide.as_ptr(), (*info).FileName.as_mut_ptr(), wide.len());
-        let result = SetFileInformationByHandle(
+        let filename = buffer
+            .as_mut_ptr()
+            .cast::<u8>()
+            .add(std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName))
+            .cast::<u16>();
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), filename, wide.len());
+        let mut io_status: IO_STATUS_BLOCK = std::mem::zeroed();
+        // The Win32 wrapper can reject relative names paired with a directory handle.
+        let mut status = NtSetInformationFile(
             source_file.as_raw_handle().cast(),
-            FileRenameInfo,
+            &mut io_status,
             info.cast(),
             u32::try_from(size).map_err(io::Error::other)?,
+            FileRenameInformation,
         );
-        if result == 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
+        if status == STATUS_PENDING {
+            let wait = WaitForSingleObject(source_file.as_raw_handle().cast(), INFINITE);
+            if wait == WAIT_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            if wait != WAIT_OBJECT_0 {
+                return Err(io::Error::other(format!(
+                    "unexpected rename wait result: {wait}"
+                )));
+            }
+            status = io_status.Anonymous.Status;
         }
+        if status < 0 {
+            return Err(io::Error::from_raw_os_error(
+                RtlNtStatusToDosError(status) as i32
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -438,5 +466,42 @@ mod tests {
         assert!(open_or_create_directory(&link).is_err());
         open_or_create_directory(&link.join("child")).unwrap();
         assert!(real.join("child").is_dir());
+    }
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::*;
+
+    #[test]
+    fn moves_unicode_name_between_directories_without_replacing() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let destination = temp.path().join("destination");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&destination).unwrap();
+        std::fs::write(source.join("first"), b"original").unwrap();
+        let source_dir = open_directory(&source).unwrap();
+        let destination_dir = open_directory(&destination).unwrap();
+        let name = "component-\u{1f4a1}.4dbase";
+        rename_noreplace(&source_dir, "first", &destination_dir, name).unwrap();
+        std::fs::write(source.join("second"), b"other").unwrap();
+        let error = rename_noreplace(&source_dir, "second", &destination_dir, name).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(destination.join(name)).unwrap(), b"original");
+        assert_eq!(std::fs::read(source.join("second")).unwrap(), b"other");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_directory_prevents_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let original = temp.path().join("original");
+        let moved = temp.path().join("moved");
+        std::fs::create_dir(&original).unwrap();
+        let directory = open_directory(&original).unwrap();
+        assert!(std::fs::rename(&original, &moved).is_err());
+        drop(directory);
+        std::fs::rename(&original, &moved).unwrap();
     }
 }

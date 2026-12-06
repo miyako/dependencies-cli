@@ -192,15 +192,12 @@ fn relative_components_override_reports_an_absolute_path() {
         .unwrap();
     assert!(output.status.success());
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let path = std::path::Path::new(report["componentsDirectory"].as_str().unwrap());
+    assert!(path.is_absolute());
+    assert_eq!(path.file_name().unwrap(), "custom");
     assert_eq!(
-        report["componentsDirectory"],
-        project
-            .path()
-            .canonicalize()
-            .unwrap()
-            .join("custom")
-            .to_str()
-            .unwrap()
+        path.parent().unwrap().canonicalize().unwrap(),
+        project.path().canonicalize().unwrap()
     );
     assert!(!project.path().join("custom").exists());
 }
