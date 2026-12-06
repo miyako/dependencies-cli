@@ -1,1 +1,100 @@
 # dependencies-cli
+
+Work in progress: macOS installation has been exercised with tool4d; Windows,
+Linux, and full reference parity are not yet validated. Do not use this
+experimental tool to prepare production projects.
+Installer, cache and report writes are anchored to open directory handles.
+Concurrent changes to managed content can require manual transaction recovery;
+do not treat a directory writable by untrusted processes as a security boundary.
+
+## Commands
+
+```text
+dependencies-cli [OPTIONS] <PROJECT>
+dependencies-cli install [OPTIONS] <PROJECT>
+dependencies-cli check [OPTIONS] <PROJECT>
+dependencies-cli list [OPTIONS] <PROJECT>
+dependencies-cli verify [OPTIONS] <PROJECT>
+dependencies-cli clean-cache [OPTIONS]
+```
+
+`list` reads the primary declarations and nearest environment overrides.
+`check` and `list --resolved` resolve remote and local dependency metadata
+without downloading archives or writing project files. `list` without
+`--resolved` does not resolve dependencies; its JSON report sets `complete`
+to `false`. Offline resolution uses verified receipt pins and cached metadata;
+missing or invalid pins are reported as incomplete.
+
+`verify` checks receipt-owned trees without networking, and `clean-cache`
+removes only marked, content-addressed cache entries. `install` places remote
+components side by side, preserves unmanaged components unless `--force` is
+given, and journals each replacement. `--no-lock` leaves the receipt unchanged;
+future runs cannot treat newly installed folders as managed. `--dry-run` performs
+a read-only check. `--update` ignores existing pins. On platforms without
+tool4d layout evidence, installation requires `--experimental-components-layout`.
+
+Credentials are chosen in this order: explicit `--github-token` or
+`--gitlab-token`, explicitly supplied JSON token file (`--github-token-file`,
+`--token-file`, or `--gitlab-token-file`), then the corresponding
+`DEPENDENCIES_GITHUB_TOKEN` or `DEPENDENCIES_GITLAB_TOKEN` environment variable.
+The token file format is `{"token":"..."}`. Tokens are never included in
+reports.
+
+The graph core covers a subset of the reference's precedence, conflict and
+cycle behavior; full differential testing remains outstanding.
+
+The experimental provider transport rejects non-public destinations, pins
+validated DNS results, and does not use proxy environment variables.
+Archive extraction rejects expansion above 1,000:1, with a 1 MiB grace for small
+entries and archives, in addition to the size and entry limits.
+
+## CI
+
+```sh
+dependencies-cli install --json ./MyProject
+tool4d --project=./MyProject/Project/MyProject.4DProject
+```
+
+For CI on a platform without a verified Components layout, installation is
+disabled unless explicitly enabled with `--experimental-components-layout`.
+`--runtime-version` supplies the target version; alternatively,
+`--runtime-path /path/to/tool4d` queries `--version`. An explicit version takes
+precedence. `--report-file` atomically writes the JSON report and cannot be
+combined with `--dry-run`.
+
+The receipt is `Components/.dependencies-cli.json`, not 4D's dependency lock.
+Use `dependencies-cli verify PROJECT` to check managed trees. Cache cleanup is
+separate: `dependencies-cli clean-cache --dry-run` previews removal and
+`dependencies-cli clean-cache --yes` removes only recognized archives from the
+marked user cache.
+
+## Release automation
+
+`build.yml` tests and builds macOS universal, Windows x64/arm64 and static
+Linux x64/arm64 artifacts. It runs the reference resolver matrix and pinned
+tool4d smoke tests on macOS and Windows. `bump.yml` opens a reviewable version
+bump PR without publishing. `release.yml` requires the tag to match
+`Cargo.toml`, all build/smoke jobs to pass, and Apple notarization and
+verification before creating a release. The token-using tool4d smoke job is
+skipped for pull requests from forks; release runs do not skip it.
+The release also checks that non-macOS installation works without the
+experimental flag. Until the remaining layout evidence permits removing that
+gate, release publication intentionally remains blocked.
+
+Configure these Actions secrets before releasing:
+
+| Secret | Value |
+| --- | --- |
+| `MACOS_CERTIFICATE_P12` | Base64-encoded Developer ID Application `.p12` |
+| `MACOS_CERTIFICATE_PASSWORD` | Password for the `.p12` |
+| `KEYCHAIN_PASSWORD` | Password for the temporary CI keychain |
+| `APPLE_API_KEY_ID` | App Store Connect API key ID |
+| `APPLE_API_ISSUER` | App Store Connect API issuer ID |
+| `APPLE_API_KEY_P8` | Base64-encoded App Store Connect `.p8` key |
+
+The workflow signs the universal executable with hardened runtime, notarizes
+the distribution ZIP, and verifies the extracted executable and both
+architectures. Apple does not support stapling tickets to ZIP files or
+standalone binaries; Gatekeeper can retrieve the ticket online. Signing,
+notarization, Linux musl builds and Windows tool4d execution still require
+successful CI runs before release.
