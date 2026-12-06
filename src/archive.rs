@@ -9,6 +9,8 @@ use zip::ZipArchive;
 pub const MAX_ARCHIVE: u64 = 1 << 30;
 pub const MAX_EXTRACTED: u64 = 2 << 30;
 pub const MAX_ENTRIES: usize = 50_000;
+pub const MAX_COMPRESSION_RATIO: u64 = 1_000;
+const RATIO_GRACE_BYTES: u64 = 1 << 20;
 
 #[derive(Debug, Error)]
 pub enum ArchiveError {
@@ -115,15 +117,32 @@ pub fn package_form(root: &Path) -> bool {
                 .unwrap_or(false)
 }
 
+fn validate_entry_ranges(
+    mut ranges: Vec<(u64, u64)>,
+    central_start: u64,
+    archive_size: u64,
+) -> Result<(), ArchiveError> {
+    ranges.sort_unstable_by_key(|range| range.0);
+    let mut previous_end = 0;
+    for (start, end) in ranges {
+        if start >= end || start < previous_end || end > central_start || end > archive_size {
+            return Err(ArchiveError::Unsafe(
+                "overlapping or invalid ZIP entry ranges".into(),
+            ));
+        }
+        previous_end = end;
+    }
+    Ok(())
+}
+
 pub fn safe_extract(archive: &Path, dest: &Path) -> Result<PathBuf, ArchiveError> {
     let file =
         crate::safe_fs::open_regular(archive).map_err(|e| ArchiveError::Io(e.to_string()))?;
-    if file
+    let archive_size = file
         .metadata()
         .map_err(|e| ArchiveError::Io(e.to_string()))?
-        .len()
-        > MAX_ARCHIVE
-    {
+        .len();
+    if archive_size > MAX_ARCHIVE {
         return Err(ArchiveError::TooLarge);
     }
     fs::create_dir(dest).map_err(|e| ArchiveError::Io(e.to_string()))?;
@@ -131,6 +150,33 @@ pub fn safe_extract(archive: &Path, dest: &Path) -> Result<PathBuf, ArchiveError
     if zip.len() > MAX_ENTRIES {
         return Err(ArchiveError::TooLarge);
     }
+    let mut compressed_total = 0u64;
+    let mut ranges = Vec::with_capacity(zip.len());
+    let mut central_start = archive_size;
+    for index in 0..zip.len() {
+        let entry = zip
+            .by_index(index)
+            .map_err(|error| ArchiveError::Malformed(error.to_string()))?;
+        if !entry.is_dir() {
+            compressed_total = compressed_total
+                .checked_add(entry.compressed_size())
+                .ok_or(ArchiveError::TooLarge)?;
+        }
+        central_start = central_start.min(entry.central_header_start());
+        let start = entry.header_start();
+        let data_start = entry.data_start();
+        let end = data_start
+            .checked_add(entry.compressed_size())
+            .ok_or(ArchiveError::TooLarge)?;
+        if data_start < start.saturating_add(30) {
+            return Err(ArchiveError::Malformed("invalid ZIP local header".into()));
+        }
+        ranges.push((start, end));
+    }
+    validate_entry_ranges(ranges, central_start, archive_size)?;
+    let archive_ratio_limit = compressed_total
+        .saturating_mul(MAX_COMPRESSION_RATIO)
+        .max(RATIO_GRACE_BYTES);
     let mut extracted = 0u64;
     let mut entries = HashSet::new();
     let mut kinds = HashMap::<String, bool>::new();
@@ -186,6 +232,15 @@ pub fn safe_extract(archive: &Path, dest: &Path) -> Result<PathBuf, ArchiveError
         if entry.size() > MAX_EXTRACTED.saturating_sub(extracted) {
             return Err(ArchiveError::TooLarge);
         }
+        let entry_ratio_limit = entry
+            .compressed_size()
+            .saturating_mul(MAX_COMPRESSION_RATIO)
+            .max(RATIO_GRACE_BYTES);
+        if entry.size() > entry_ratio_limit {
+            return Err(ArchiveError::Unsafe(format!(
+                "{name}: compression ratio exceeds limit"
+            )));
+        }
         let target = dest.join(&name);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|e| ArchiveError::Io(e.to_string()))?;
@@ -196,6 +251,7 @@ pub fn safe_extract(archive: &Path, dest: &Path) -> Result<PathBuf, ArchiveError
             .open(&target)
             .map_err(|e| ArchiveError::Io(e.to_string()))?;
         let mut buffer = [0; 65536];
+        let mut entry_extracted = 0u64;
         loop {
             let count = entry
                 .read(&mut buffer)
@@ -206,8 +262,16 @@ pub fn safe_extract(archive: &Path, dest: &Path) -> Result<PathBuf, ArchiveError
             extracted = extracted
                 .checked_add(count as u64)
                 .ok_or(ArchiveError::TooLarge)?;
+            entry_extracted = entry_extracted
+                .checked_add(count as u64)
+                .ok_or(ArchiveError::TooLarge)?;
             if extracted > MAX_EXTRACTED {
                 return Err(ArchiveError::TooLarge);
+            }
+            if extracted > archive_ratio_limit || entry_extracted > entry_ratio_limit {
+                return Err(ArchiveError::Unsafe(format!(
+                    "{name}: compression ratio exceeds limit"
+                )));
             }
             output
                 .write_all(&buffer[..count])
@@ -318,6 +382,55 @@ mod tests {
                 "{names:?}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_extreme_expansion_but_allows_small_highly_compressed_files() {
+        for (size, accepted) in [(512 * 1024, true), (8 * 1024 * 1024, false)] {
+            let temp = tempfile::tempdir().unwrap();
+            let archive = temp.path().join("archive.zip");
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer
+                .start_file("c.4dbase/Project/c.4DProject", options)
+                .unwrap();
+            writer.write_all(b"{}").unwrap();
+            writer.start_file("c.4dbase/zeros", options).unwrap();
+            writer.write_all(&vec![0; size]).unwrap();
+            fs::write(&archive, writer.finish().unwrap().into_inner()).unwrap();
+            let result = safe_extract(&archive, &temp.path().join("extract"));
+            if accepted {
+                assert!(result.is_ok());
+            } else {
+                assert!(matches!(result, Err(ArchiveError::Unsafe(_))));
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_overlapping_headers_and_data_but_allows_adjacent_entries() {
+        assert!(validate_entry_ranges(vec![(0, 40), (40, 80)], 100, 120).is_ok());
+        assert!(validate_entry_ranges(vec![(0, 40), (35, 80)], 100, 120).is_err());
+        assert!(validate_entry_ranges(vec![(0, 40), (0, 40)], 100, 120).is_err());
+        assert!(validate_entry_ranges(vec![(0, 110)], 100, 120).is_err());
+    }
+
+    #[test]
+    fn rejects_zip_entries_with_a_shared_local_header() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("archive.zip");
+        let mut bytes = zip_bytes(&[("a", b"first"), ("b", b"second")]);
+        let headers: Vec<_> = bytes
+            .windows(4)
+            .enumerate()
+            .filter_map(|(index, bytes)| (bytes == b"PK\x01\x02").then_some(index))
+            .collect();
+        assert_eq!(headers.len(), 2);
+        let first = bytes[headers[0] + 42..headers[0] + 46].to_vec();
+        bytes[headers[1] + 42..headers[1] + 46].copy_from_slice(&first);
+        fs::write(&archive, bytes).unwrap();
+        assert!(safe_extract(&archive, &temp.path().join("extract")).is_err());
     }
 
     #[test]

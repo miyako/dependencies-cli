@@ -44,6 +44,8 @@ cycle behavior; full differential testing remains outstanding.
 
 The experimental provider transport rejects non-public destinations, pins
 validated DNS results, and does not use proxy environment variables.
+Archive extraction rejects expansion above 1,000:1, with a 1 MiB grace for small
+entries and archives, in addition to the size and entry limits.
 
 ## CI
 
