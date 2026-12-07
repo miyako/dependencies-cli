@@ -1,7 +1,11 @@
+import json
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from textwrap import dedent
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -112,6 +116,47 @@ class ReleasePreflightTests(unittest.TestCase):
         search_list = 'security list-keychains -d user -s "$KEYCHAIN" "${ORIGINAL_KEYCHAINS[@]}"'
         self.assertLess(workflow.index(search_list), workflow.index('IDENTITY=$(security find-identity'))
         self.assertLess(workflow.index(search_list), workflow.index("codesign --force"))
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is required for the release workflow")
+    def test_release_ticket_must_cover_both_distributed_slices(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/release.yml").read_text(
+            encoding="utf-8"
+        )
+        loop = "          for arch in arm64 x86_64; do\n" + workflow.split(
+            "          for arch in arm64 x86_64; do\n", 1
+        )[1].split("          done\n", 1)[0] + "          done\n"
+        script = """\
+set -euo pipefail
+SECRET_DIR="$1"
+codesign() {
+  case "$3" in
+    arm64) echo "CDHash=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ;;
+    x86_64) echo "CDHash=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" ;;
+    *) return 1 ;;
+  esac
+}
+""" + dedent(loop)
+        tickets = [
+            {"arch": "arm64", "cdhash": "a" * 40},
+            {"arch": "x86_64", "cdhash": "b" * 40},
+        ]
+        cases = [
+            ("Accepted", tickets, True),
+            ("Invalid", tickets, False),
+            ("Accepted", tickets[:1], False),
+            ("Accepted", [tickets[0], {"arch": "x86_64", "cdhash": "c" * 40}], False),
+            ("Accepted", None, False),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            for status, contents, expected in cases:
+                with self.subTest(status=status, contents=contents):
+                    (Path(directory) / "notary-log.json").write_text(
+                        json.dumps({"status": status, "ticketContents": contents}), encoding="utf-8"
+                    )
+                    result = subprocess.run(
+                        ["bash", "-c", script, "ticket-test", directory], capture_output=True
+                    )
+                    self.assertEqual(result.returncode == 0, expected, result.stderr)
 
     def test_ci_runs_on_feature_branch_pushes(self):
         workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/build.yml").read_text(

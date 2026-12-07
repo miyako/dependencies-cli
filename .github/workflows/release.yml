@@ -121,7 +121,7 @@ jobs:
               security list-keychains -d user -s "${ORIGINAL_KEYCHAINS[@]}" || { echo "Failed to restore keychain search list" >&2; cleanup_status=1; }
             fi
             security delete-keychain "$KEYCHAIN" >/dev/null 2>&1 || true
-            rm -f "$CERTIFICATE" "$SECRET_DIR/notary.json"
+            rm -f "$CERTIFICATE" "$SECRET_DIR/notary.json" "$SECRET_DIR/notary-log.json"
             rmdir "$SECRET_DIR" 2>/dev/null || true
             return "$cleanup_status"
           }
@@ -165,14 +165,22 @@ jobs:
             echo "Apple did not accept the notarization submission" >&2
             exit 1
           fi
+          SUBMISSION_ID=$(jq -er '.id | select(type == "string" and length > 0)' "$SECRET_DIR/notary.json")
+          xcrun notarytool log "$SUBMISSION_ID" --apple-id "$NOTARYTOOL_APPLE_ID" --password "$NOTARYTOOL_PASSWORD" --team-id "$NOTARYTOOL_TEAM_ID" > "$SECRET_DIR/notary-log.json"
           mkdir distributed
           ditto -x -k "$PACKAGE" distributed
           cmp package/dependencies-cli distributed/package/dependencies-cli
           codesign --verify --strict --verbose=2 distributed/package/dependencies-cli
-          spctl --assess --type execute --verbose=4 distributed/package/dependencies-cli
           lipo distributed/package/dependencies-cli -verify_arch arm64
           lipo distributed/package/dependencies-cli -verify_arch x86_64
-          rm -f "$SECRET_DIR/notary.json"
+          for arch in arm64 x86_64; do
+            CDHASH=$(codesign -d --arch "$arch" -vvv distributed/package/dependencies-cli 2>&1 | awk -F= '/^CDHash=/ {print $2}')
+            if [[ ! "$CDHASH" =~ ^[[:xdigit:]]{40}$ ]] || ! jq -e --arg arch "$arch" --arg hash "$CDHASH" \
+              '.status == "Accepted" and any(.ticketContents[]?; .arch == $arch and .cdhash == $hash)' "$SECRET_DIR/notary-log.json" >/dev/null; then
+              echo "Notarization ticket does not cover distributed $arch executable" >&2
+              exit 1
+            fi
+          done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-macos

@@ -95,16 +95,17 @@ Configure these Actions secrets before releasing:
 
 | Secret | Value |
 | --- | --- |
-| `MACOS_CERTIFICATE_P12` | Base64-encoded Developer ID Application `.p12` |
-| `MACOS_CERTIFICATE_PASSWORD` | Password for the `.p12` |
+| `APPLE_DEVELOPER_ID_CERTIFICATE` | Base64-encoded Developer ID Application `.p12` |
+| `APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD` | Password for the `.p12` |
 | `KEYCHAIN_PASSWORD` | Password for the temporary CI keychain |
-| `APPLE_API_KEY_ID` | App Store Connect API key ID |
-| `APPLE_API_ISSUER` | App Store Connect API issuer ID |
-| `APPLE_API_KEY_P8` | Base64-encoded App Store Connect `.p8` key |
+| `NOTARYTOOL_APPLE_ID` | Apple ID for notarization |
+| `NOTARYTOOL_PASSWORD` | Apple app-specific password |
+| `NOTARYTOOL_TEAM_ID` | Apple Developer team ID |
 
 The workflow signs the universal executable with hardened runtime, notarizes
-the distribution ZIP, and verifies the extracted executable and both
-architectures. Apple does not support stapling tickets to ZIP files or
+the distribution ZIP, and verifies the extracted executable, both
+architectures, and their code hashes against Apple's notarization ticket.
+Apple does not support stapling tickets to ZIP files or
 standalone binaries; Gatekeeper can retrieve the ticket online. Signing,
 notarization, Linux musl builds and Windows tool4d execution still require
 successful CI runs before release.
