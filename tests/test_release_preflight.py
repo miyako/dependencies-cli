@@ -90,6 +90,20 @@ class ReleasePreflightTests(unittest.TestCase):
         self.assertIn("needs: [version, package]", workflow)
         self.assertIn("gh api --method POST", workflow)
 
+    def test_release_checks_both_architectures_before_and_after_packaging(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/release.yml").read_text(
+            encoding="utf-8"
+        )
+        checks = [line.strip() for line in workflow.splitlines() if line.strip().startswith("lipo ")]
+        self.assertEqual(
+            checks,
+            [
+                f"lipo {path} -verify_arch {arch}"
+                for path in ("package/dependencies-cli", "distributed/package/dependencies-cli")
+                for arch in ("arm64", "x86_64")
+            ],
+        )
+
     def test_ci_runs_on_feature_branch_pushes(self):
         workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/build.yml").read_text(
             encoding="utf-8"

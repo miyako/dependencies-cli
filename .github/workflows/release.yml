@@ -134,8 +134,8 @@ jobs:
           cp unsigned/dependencies-cli package/dependencies-cli
           cp LICENSE README.md package/
           chmod +x package/dependencies-cli
-          lipo -verify_arch arm64 package/dependencies-cli
-          lipo -verify_arch x86_64 package/dependencies-cli
+          lipo package/dependencies-cli -verify_arch arm64
+          lipo package/dependencies-cli -verify_arch x86_64
           codesign --force --options runtime --timestamp --keychain "$KEYCHAIN" --sign "$IDENTITY" package/dependencies-cli
           codesign --verify --strict --verbose=2 package/dependencies-cli
           PACKAGE="release-macos/dependencies-cli_${VERSION}_macos_universal.zip"
@@ -150,8 +150,8 @@ jobs:
           cmp package/dependencies-cli distributed/package/dependencies-cli
           codesign --verify --strict --verbose=2 distributed/package/dependencies-cli
           spctl --assess --type execute --verbose=4 distributed/package/dependencies-cli
-          lipo -verify_arch arm64 distributed/package/dependencies-cli
-          lipo -verify_arch x86_64 distributed/package/dependencies-cli
+          lipo distributed/package/dependencies-cli -verify_arch arm64
+          lipo distributed/package/dependencies-cli -verify_arch x86_64
           rm -f "$SECRET_DIR/notary.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
