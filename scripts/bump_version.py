@@ -1,4 +1,4 @@
-"""Prepare a reviewed Cargo version bump; publishing is a separate workflow."""
+"""Commit a Cargo version bump directly to the selected branch; publishing is a separate workflow."""
 import datetime
 import re
 import sys

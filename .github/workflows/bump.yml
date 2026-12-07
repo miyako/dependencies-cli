@@ -3,26 +3,18 @@ name: Bump version
 on:
   workflow_dispatch:
     inputs:
-      increment:
-        description: Semantic version component to increment
+      mode:
+        description: Semantic source version increment
         required: true
         type: choice
         options: [patch, minor, major]
-  workflow_call:
-    inputs:
-      increment:
-        required: true
-        type: string
-    outputs:
-      version:
-        description: Proposed package version
-        value: ${{ jobs.bump.outputs.version }}
+        default: patch
 
 permissions:
   contents: read
 
 concurrency:
-  group: version-bump-${{ github.repository }}
+  group: bump-version-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -30,63 +22,44 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
-      pull-requests: write
-    outputs:
-      version: ${{ steps.bump.outputs.version }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ github.event.repository.default_branch }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
-      - id: bump
+      - name: Require manual bump dispatch on a branch
+        if: ${{ !startsWith(github.ref, 'refs/heads/') }}
+        run: |
+          echo "Bump version must be dispatched on a branch." >&2
+          exit 1
+      - name: Validate, bump and commit only version source metadata to the selected branch
         env:
-          INCREMENT: ${{ inputs.increment }}
+          MODE: ${{ inputs.mode }}
         run: |
           set -euo pipefail
-          case "$INCREMENT" in patch|minor|major) ;; *) echo "Invalid version increment" >&2; exit 1 ;; esac
+          case "$MODE" in patch|minor|major) ;; *) echo "Invalid version increment" >&2; exit 1 ;; esac
+          if git status --porcelain --untracked-files=all | grep -q .; then
+            echo "Release source checkout must be clean, including the index" >&2
+            exit 1
+          fi
+          git fetch --no-tags origin "+${{ github.ref }}:refs/remotes/origin/bump-selected"
+          if [[ "$(git rev-parse refs/remotes/origin/bump-selected)" != "${{ github.sha }}" ]]; then
+            echo "Selected branch moved since dispatch; run Bump version again" >&2
+            exit 1
+          fi
           CURRENT=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; p=json.load(sys.stdin)["packages"]; print(next(x["version"] for x in p if x["name"]=="dependencies-cli"))')
-          VERSION=$(python3 scripts/bump_version.py . "$CURRENT" "$INCREMENT")
+          VERSION=$(python3 scripts/bump_version.py . "$CURRENT" "$MODE")
           cargo update --workspace
           ACTUAL=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; p=json.load(sys.stdin)["packages"]; print(next(x["version"] for x in p if x["name"]=="dependencies-cli"))')
           if [[ "$VERSION" != "$ACTUAL" ]]; then
             echo "Updated Cargo version does not match the proposed version" >&2
             exit 1
           fi
-          printf 'version=%s\n' "$VERSION" >> "$GITHUB_OUTPUT"
-      - name: Create reviewed bump pull request
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.bump.outputs.version }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-        run: |
-          set -euo pipefail
-          BRANCH="release/v${VERSION}"
-          REMOTE_BRANCH=$(git ls-remote --heads origin "refs/heads/$BRANCH")
-          if [[ -n "$REMOTE_BRANCH" ]]; then
-            git fetch origin "refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
-            BASE=$(git merge-base HEAD "origin/$BRANCH")
-            UNEXPECTED=$(git diff --name-only "$BASE" "origin/$BRANCH" -- . ':!Cargo.toml' ':!Cargo.lock' ':!CHANGELOG.md')
-            if [[ -n "$UNEXPECTED" ]] || ! git diff --quiet "origin/$BRANCH" -- Cargo.toml Cargo.lock CHANGELOG.md; then
-              echo "Existing bump branch does not match the proposed version changes: $BRANCH" >&2
-              exit 1
-            fi
-            echo "Reusing matching bump branch: $BRANCH"
-          else
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git switch -c "$BRANCH"
-            git add Cargo.toml Cargo.lock CHANGELOG.md
-            git diff --cached --check
-            git commit -m "Prepare v${VERSION}"
-            git push origin "$BRANCH"
-          fi
-          PRS=$(gh pr list --base "$DEFAULT_BRANCH" --head "$BRANCH" --state all --json state,url)
-          OPEN_PR=$(printf '%s' "$PRS" | python3 -c 'import json,sys; print(next((p["url"] for p in json.load(sys.stdin) if p["state"] == "OPEN"), ""))')
-          if [[ -n "$OPEN_PR" ]]; then
-            echo "$OPEN_PR"
-          elif [[ "$PRS" != "[]" ]]; then
-            echo "The bump branch already has a closed or merged pull request: $BRANCH" >&2
+          git add Cargo.toml Cargo.lock CHANGELOG.md
+          git diff --cached --check
+          if git diff --cached --quiet; then
+            echo "Version bump did not change any source metadata" >&2
             exit 1
-          else
-            gh pr create --base "$DEFAULT_BRANCH" --head "$BRANCH" --title "Prepare v${VERSION}" --body "Prepare version ${VERSION} for review. This pull request does not publish a release."
           fi
+          git -c user.name "github-actions[bot]" -c user.email "41898282+github-actions[bot]@users.noreply.github.com" commit -m "Bump version to ${VERSION}"
+          git push origin "HEAD:${{ github.ref }}"
