@@ -95,37 +95,35 @@ jobs:
       - name: Sign, notarize and verify universal executable
         env:
           VERSION: ${{ needs.version.outputs.version }}
-          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
-          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_DEVELOPER_ID_CERTIFICATE: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE }}
+          APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD }}
           KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
-          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          NOTARYTOOL_APPLE_ID: ${{ secrets.NOTARYTOOL_APPLE_ID }}
+          NOTARYTOOL_PASSWORD: ${{ secrets.NOTARYTOOL_PASSWORD }}
+          NOTARYTOOL_TEAM_ID: ${{ secrets.NOTARYTOOL_TEAM_ID }}
         shell: bash
         run: |
           set -euo pipefail
-          : "${MACOS_CERTIFICATE_P12:?missing signing certificate}"
-          : "${MACOS_CERTIFICATE_PASSWORD:?missing certificate password}"
+          : "${APPLE_DEVELOPER_ID_CERTIFICATE:?missing signing certificate}"
+          : "${APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD:?missing certificate password}"
           : "${KEYCHAIN_PASSWORD:?missing temporary keychain password}"
-          : "${APPLE_API_KEY_ID:?missing Apple API key ID}"
-          : "${APPLE_API_ISSUER:?missing Apple API issuer ID}"
-          : "${APPLE_API_KEY_P8:?missing Apple API private key}"
+          : "${NOTARYTOOL_APPLE_ID:?missing Apple ID for notarization}"
+          : "${NOTARYTOOL_PASSWORD:?missing app-specific password for notarization}"
+          : "${NOTARYTOOL_TEAM_ID:?missing Apple team ID for notarization}"
           SECRET_DIR=$(mktemp -d "$RUNNER_TEMP/dependencies-signing.XXXXXX")
           KEYCHAIN="$SECRET_DIR/signing.keychain-db"
           CERTIFICATE="$SECRET_DIR/certificate.p12"
-          API_KEY="$SECRET_DIR/AuthKey.p8"
           cleanup() {
             security delete-keychain "$KEYCHAIN" >/dev/null 2>&1 || true
-            rm -f "$CERTIFICATE" "$API_KEY" "$SECRET_DIR/notary.json"
+            rm -f "$CERTIFICATE" "$SECRET_DIR/notary.json"
             rmdir "$SECRET_DIR" 2>/dev/null || true
           }
           trap cleanup EXIT
-          printf '%s' "$MACOS_CERTIFICATE_P12" | base64 -D > "$CERTIFICATE"
-          printf '%s' "$APPLE_API_KEY_P8" | base64 -D > "$API_KEY"
+          printf '%s' "$APPLE_DEVELOPER_ID_CERTIFICATE" | base64 -D > "$CERTIFICATE"
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
           security set-keychain-settings -lut 21600 "$KEYCHAIN"
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
-          security import "$CERTIFICATE" -k "$KEYCHAIN" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          security import "$CERTIFICATE" -k "$KEYCHAIN" -P "$APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
           security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
           IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" | awk '/Developer ID Application:/ {print $2; exit}')
           if [[ -z "$IDENTITY" ]]; then
@@ -142,7 +140,7 @@ jobs:
           codesign --verify --strict --verbose=2 package/dependencies-cli
           PACKAGE="release-macos/dependencies-cli_${VERSION}_macos_universal.zip"
           ditto -c -k --sequesterRsrc --keepParent package "$PACKAGE"
-          xcrun notarytool submit "$PACKAGE" --key "$API_KEY" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" --wait --output-format json > "$SECRET_DIR/notary.json"
+          xcrun notarytool submit "$PACKAGE" --apple-id "$NOTARYTOOL_APPLE_ID" --password "$NOTARYTOOL_PASSWORD" --team-id "$NOTARYTOOL_TEAM_ID" --wait --output-format json > "$SECRET_DIR/notary.json"
           if ! jq -e '.status == "Accepted"' "$SECRET_DIR/notary.json" >/dev/null; then
             echo "Apple did not accept the notarization submission" >&2
             exit 1
