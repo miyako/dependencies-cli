@@ -27,23 +27,22 @@ jobs:
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
-      - name: Require manual bump dispatch on a branch
-        if: ${{ !startsWith(github.ref, 'refs/heads/') }}
-        run: |
-          echo "Bump version must be dispatched on a branch." >&2
-          exit 1
       - name: Validate, bump and commit only version source metadata to the selected branch
         env:
           MODE: ${{ inputs.mode }}
         run: |
           set -euo pipefail
           case "$MODE" in patch|minor|major) ;; *) echo "Invalid version increment" >&2; exit 1 ;; esac
+          if [[ "${GITHUB_EVENT_NAME:-}" != "workflow_dispatch" || "${GITHUB_REF:-}" != "refs/heads/"* ]]; then
+            echo "Bump version must be dispatched on a branch" >&2
+            exit 1
+          fi
           if git status --porcelain --untracked-files=all | grep -q .; then
             echo "Release source checkout must be clean, including the index" >&2
             exit 1
           fi
-          git fetch --no-tags origin "+${{ github.ref }}:refs/remotes/origin/bump-selected"
-          if [[ "$(git rev-parse refs/remotes/origin/bump-selected)" != "${{ github.sha }}" ]]; then
+          git fetch --no-tags origin "+${GITHUB_REF}:refs/remotes/origin/bump-selected"
+          if [[ "$(git rev-parse refs/remotes/origin/bump-selected)" != "${GITHUB_SHA}" ]]; then
             echo "Selected branch moved since dispatch; run Bump version again" >&2
             exit 1
           fi
@@ -62,4 +61,4 @@ jobs:
             exit 1
           fi
           git -c user.name=github-actions[bot] -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -m "Bump version to ${VERSION}"
-          git push origin "HEAD:${{ github.ref }}"
+          git push origin "HEAD:${GITHUB_REF}"
