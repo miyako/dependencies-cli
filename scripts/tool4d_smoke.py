@@ -45,8 +45,8 @@ def main(binary, runtime, fixture):
             return project
 
         def install(project, *options):
-            command = [str(binary), "install", "--json", "--experimental-components-layout",
-                       "--runtime-path", str(runtime), *options, str(project / "Project/Probe.4DProject")]
+            command = [str(binary), "install", "--json", "--runtime-path", str(runtime),
+                       *options, str(project / "Project/Probe.4DProject")]
             return json.loads(run(command, env))
 
         def check_loaded(project):

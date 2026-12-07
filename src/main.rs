@@ -81,6 +81,10 @@ fn components_path(package: &Path, override_path: Option<&Path>) -> std::io::Res
     }
 }
 
+fn components_layout_validated(target_os: &str) -> bool {
+    matches!(target_os, "macos" | "windows")
+}
+
 fn abort(cli: &Cli, status: i32, code: &str, message: impl std::fmt::Display) -> ! {
     let command = match &cli.command {
         Some(Command::Install { .. }) | None => {
@@ -452,8 +456,19 @@ fn main() {
         ),
         (None, None) => None,
     };
-    if installing && !cfg!(target_os = "macos") && !cli.experimental_components_layout {
-        abort(&cli, 2, "platform_not_validated", "Components installation layout is not yet validated on this platform; pass --experimental-components-layout only for testing.");
+    if installing
+        && !components_layout_validated(std::env::consts::OS)
+        && !cli.experimental_components_layout
+    {
+        abort(
+            &cli,
+            2,
+            "platform_not_validated",
+            format!(
+                "Components installation layout is not yet validated on {}; pass --experimental-components-layout only for testing.",
+                std::env::consts::OS
+            ),
+        );
     }
     let components = components_path(&package, cli.components.as_deref())
         .unwrap_or_else(|error| abort(&cli, 1, "filesystem_error", error));
@@ -570,7 +585,7 @@ fn main() {
             .entries
             .iter()
             .any(|entry| entry.error.as_ref().is_some_and(|error| error.fatal));
-        if installing && !cfg!(target_os = "macos") {
+        if installing && !components_layout_validated(std::env::consts::OS) {
             warnings.push(
                 "Components layout has not been validated with tool4d on this platform".into(),
             );
@@ -753,6 +768,14 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn components_layout_is_validated_only_for_smoke_tested_platforms() {
+        assert!(components_layout_validated("macos"));
+        assert!(components_layout_validated("windows"));
+        assert!(!components_layout_validated("linux"));
+        assert!(!components_layout_validated("freebsd"));
+    }
 
     #[test]
     fn token_precedence_is_cli_then_explicit_file_then_environment() {
