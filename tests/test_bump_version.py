@@ -1,5 +1,5 @@
-import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -54,23 +54,31 @@ class BumpWorkflowTests(unittest.TestCase):
             "CHANGELOG.md": "# Changelog\n",
         }
         self.write_files(self.files)
+        (self.repo / "scripts").mkdir()
+        shutil.copy(
+            Path(__file__).resolve().parents[1] / "scripts" / "bump_version.py",
+            self.repo / "scripts" / "bump_version.py",
+        )
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        cargo = self.bin / "cargo"
+        cargo.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, re, sys\n"
+            "manifest = open('Cargo.toml', encoding='utf-8').read()\n"
+            "version = re.search(r'(?m)^version = \"([^\"]+)\"', manifest).group(1)\n"
+            "if sys.argv[1] == 'metadata':\n"
+            "    print(json.dumps({'packages': [{'name': 'dependencies-cli', 'version': version}]}))\n"
+            "elif sys.argv[1] == 'update':\n"
+            "    lock = open('Cargo.lock', encoding='utf-8').read()\n"
+            "    open('Cargo.lock', 'w', encoding='utf-8').write(re.sub(r'(?m)^version = \"[^\"]+\"', f'version = \"{version}\"', lock, count=1))\n", encoding="utf-8"
+        )
+        cargo.chmod(0o755)
         self.git("add", ".")
         self.git("commit", "-m", "Initial")
         self.git("push", "origin", "main")
-        self.proposed = {name: text.replace("1.2.3", "1.2.4") for name, text in self.files.items()}
-        self.proposed["CHANGELOG.md"] += "\n## [1.2.4]\n"
-        self.bin = self.root / "bin"
-        self.bin.mkdir()
-        gh = self.bin / "gh"
-        gh.write_text(
-            "#!/bin/bash\nset -euo pipefail\n"
-            "printf '%s\\n' \"$*\" >> \"$GH_CALLS\"\n"
-            "if [[ \"$2\" == list ]]; then printf '%s\\n' \"$TEST_PRS\"; "
-            "else echo https://example.invalid/pull/1; fi\n", encoding="utf-8"
-        )
-        gh.chmod(0o755)
         workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/bump.yml").read_text(encoding="utf-8")
-        block = workflow.split("      - name: Create reviewed bump pull request\n", 1)[1].split("        run: |\n", 1)[1]
+        block = workflow.split("      - name: Validate, bump and commit only version source metadata to the selected branch\n", 1)[1].split("        run: |\n", 1)[1]
         self.script = "\n".join(line[10:] for line in block.splitlines())
 
     def git(self, *args):
@@ -80,70 +88,56 @@ class BumpWorkflowTests(unittest.TestCase):
         for name, text in files.items():
             (self.repo / name).write_text(text, encoding="utf-8")
 
-    def prepare_remote(self, extra=False):
-        self.git("switch", "-c", "release/v1.2.4")
-        self.write_files(self.proposed)
-        if extra:
-            (self.repo / "unrelated.txt").write_text("Unrelated change\n", encoding="utf-8")
-        self.git("add", ".")
-        self.git("commit", "-m", "Prepare")
-        self.git("push", "origin", "release/v1.2.4")
-        self.git("switch", "main")
-
-    def run_workflow(self, prs=()):
-        self.write_files(self.proposed)
+    def run_workflow(self, mode="patch"):
         env = dict(os.environ, PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}",
-                   GH_CALLS=str(self.root / "calls"), TEST_PRS=json.dumps(prs),
-                   VERSION="1.2.4", DEFAULT_BRANCH="main")
+                   GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/main",
+                   GITHUB_SHA=self.git("rev-parse", "HEAD"), MODE=mode)
         return subprocess.run(["bash", "-euo", "pipefail", "-c", self.script],
                               cwd=self.repo, env=env, capture_output=True, text=True)
 
-    def test_fresh_bump_creates_branch_and_pr(self):
+    def test_bump_commits_directly_to_selected_branch(self):
+        original = self.git("rev-parse", "HEAD")
         result = self.run_workflow()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("pr create", (self.root / "calls").read_text())
-        self.assertEqual(self.git("rev-parse", "HEAD"), self.git("rev-parse", "origin/release/v1.2.4"))
+        self.assertEqual(self.git("log", "-1", "--format=%s", "origin/main"), "Bump version to 1.2.4")
+        self.assertEqual(self.git("log", "-1", "--format=%an", "origin/main"), "github-actions[bot]")
+        self.assertIn('version = "1.2.4"', self.git("show", "origin/main:Cargo.toml"))
+        self.assertIn('version = "1.2.4"', self.git("show", "origin/main:Cargo.lock"))
+        self.assertIn("## [1.2.4]", self.git("show", "origin/main:CHANGELOG.md"))
+        changed = self.git("diff", "--name-only", original, "origin/main").splitlines()
+        self.assertEqual(sorted(changed), ["CHANGELOG.md", "Cargo.lock", "Cargo.toml"])
 
-    def test_retry_preserves_existing_branch_and_creates_missing_pr(self):
-        self.prepare_remote()
-        original = self.git("rev-parse", "origin/release/v1.2.4")
-        result = self.run_workflow()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(original, self.git("rev-parse", "origin/release/v1.2.4"))
-        self.assertIn("pr create", (self.root / "calls").read_text())
-
-    def test_retry_reuses_open_pr(self):
-        self.prepare_remote()
-        result = self.run_workflow([{"state": "OPEN", "url": "https://example.invalid/pull/1"}])
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn("pr create", (self.root / "calls").read_text())
-        self.assertIn("https://example.invalid/pull/1", result.stdout)
-
-    def test_retry_rejects_conflicting_branch(self):
-        self.prepare_remote()
-        self.proposed["Cargo.lock"] += "unexpected\n"
-        original = self.git("rev-parse", "origin/release/v1.2.4")
+    def test_bump_rejects_moved_branch(self):
+        original = self.git("rev-parse", "HEAD")
+        self.git("commit", "--allow-empty", "-m", "Extra")
+        self.git("push", "origin", "main")
+        self.git("reset", "--hard", original)
         result = self.run_workflow()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("does not match", result.stderr)
-        self.assertEqual(original, self.git("rev-parse", "origin/release/v1.2.4"))
-        self.assertFalse((self.root / "calls").exists())
+        self.assertIn("moved since dispatch", result.stderr)
+        self.assertEqual(self.git("log", "-1", "--format=%s", "origin/main"), "Extra")
 
-    def test_retry_rejects_unrelated_branch_changes(self):
-        self.prepare_remote(extra=True)
-        original = self.git("rev-parse", "origin/release/v1.2.4")
+    def test_bump_rejects_dirty_checkout(self):
+        (self.repo / "scratch.txt").write_text("Untracked\n", encoding="utf-8")
         result = self.run_workflow()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("does not match", result.stderr)
-        self.assertEqual(original, self.git("rev-parse", "origin/release/v1.2.4"))
-        self.assertFalse((self.root / "calls").exists())
+        self.assertIn("clean", result.stderr)
+        self.assertEqual(self.git("log", "-1", "--format=%s", "origin/main"), "Initial")
 
-    def test_retry_rejects_closed_pr(self):
-        self.prepare_remote()
-        result = self.run_workflow([{"state": "CLOSED", "url": "https://example.invalid/pull/1"}])
+    def test_bump_rejects_invalid_mode(self):
+        result = self.run_workflow(mode="patchx")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("closed or merged", result.stderr)
-        self.assertNotIn("pr create", (self.root / "calls").read_text())
+        self.assertIn("Invalid version increment", result.stderr)
+        self.assertEqual(self.git("log", "-1", "--format=%s", "origin/main"), "Initial")
+
+    def test_bump_rejects_already_prepared_version(self):
+        (self.repo / "CHANGELOG.md").write_text("# Changelog\n\n## [1.2.4]\n", encoding="utf-8")
+        self.git("commit", "-am", "Changelog")
+        self.git("push", "origin", "main")
+        result = self.run_workflow()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("changelog already contains", result.stderr)
+        self.assertEqual(self.git("log", "-1", "--format=%s", "origin/main"), "Changelog")
 
 
 if __name__ == "__main__":
