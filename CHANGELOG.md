@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.3] - 2026-12-07
+
+### Changed
+
+- Prepared version 0.1.3.
+
 ## [0.1.2] - 2026-12-07
 
 ### Changed
