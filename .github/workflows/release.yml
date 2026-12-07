@@ -113,10 +113,17 @@ jobs:
           SECRET_DIR=$(mktemp -d "$RUNNER_TEMP/dependencies-signing.XXXXXX")
           KEYCHAIN="$SECRET_DIR/signing.keychain-db"
           CERTIFICATE="$SECRET_DIR/certificate.p12"
+          ORIGINAL_KEYCHAINS=()
+          KEYCHAINS_CHANGED=false
           cleanup() {
+            local cleanup_status=0
+            if "$KEYCHAINS_CHANGED"; then
+              security list-keychains -d user -s "${ORIGINAL_KEYCHAINS[@]}" || { echo "Failed to restore keychain search list" >&2; cleanup_status=1; }
+            fi
             security delete-keychain "$KEYCHAIN" >/dev/null 2>&1 || true
             rm -f "$CERTIFICATE" "$SECRET_DIR/notary.json"
             rmdir "$SECRET_DIR" 2>/dev/null || true
+            return "$cleanup_status"
           }
           trap cleanup EXIT
           printf '%s' "$APPLE_DEVELOPER_ID_CERTIFICATE" | base64 -D > "$CERTIFICATE"
@@ -124,7 +131,17 @@ jobs:
           security set-keychain-settings -lut 21600 "$KEYCHAIN"
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
           security import "$CERTIFICATE" -k "$KEYCHAIN" -P "$APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          echo "Configuring key access"
           security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          KEYCHAIN_LIST=$(security list-keychains -d user)
+          while IFS= read -r line; do
+            [[ "$line" == *\"*\"* ]] || { echo "Unexpected keychain search list format" >&2; exit 1; }
+            line=${line#*\"}
+            ORIGINAL_KEYCHAINS+=("${line%\"*}")
+          done <<< "$KEYCHAIN_LIST"
+          security list-keychains -d user -s "$KEYCHAIN" "${ORIGINAL_KEYCHAINS[@]}"
+          KEYCHAINS_CHANGED=true
+          echo "Finding Developer ID signing identity"
           IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" | awk '/Developer ID Application:/ {print $2; exit}')
           if [[ -z "$IDENTITY" ]]; then
             echo "Developer ID Application identity not found" >&2
@@ -134,12 +151,15 @@ jobs:
           cp unsigned/dependencies-cli package/dependencies-cli
           cp LICENSE README.md package/
           chmod +x package/dependencies-cli
+          echo "Checking unsigned executable architectures"
           lipo package/dependencies-cli -verify_arch arm64
           lipo package/dependencies-cli -verify_arch x86_64
+          echo "Signing universal executable"
           codesign --force --options runtime --timestamp --keychain "$KEYCHAIN" --sign "$IDENTITY" package/dependencies-cli
           codesign --verify --strict --verbose=2 package/dependencies-cli
           PACKAGE="release-macos/dependencies-cli_${VERSION}_macos_universal.zip"
           ditto -c -k --sequesterRsrc --keepParent package "$PACKAGE"
+          echo "Submitting signed package for notarization"
           xcrun notarytool submit "$PACKAGE" --apple-id "$NOTARYTOOL_APPLE_ID" --password "$NOTARYTOOL_PASSWORD" --team-id "$NOTARYTOOL_TEAM_ID" --wait --output-format json > "$SECRET_DIR/notary.json"
           if ! jq -e '.status == "Accepted"' "$SECRET_DIR/notary.json" >/dev/null; then
             echo "Apple did not accept the notarization submission" >&2

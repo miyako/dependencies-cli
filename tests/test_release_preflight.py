@@ -104,6 +104,15 @@ class ReleasePreflightTests(unittest.TestCase):
             ],
         )
 
+    def test_release_keychain_is_searchable_and_search_list_is_restored(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/release.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('security list-keychains -d user -s "${ORIGINAL_KEYCHAINS[@]}"', workflow)
+        search_list = 'security list-keychains -d user -s "$KEYCHAIN" "${ORIGINAL_KEYCHAINS[@]}"'
+        self.assertLess(workflow.index(search_list), workflow.index('IDENTITY=$(security find-identity'))
+        self.assertLess(workflow.index(search_list), workflow.index("codesign --force"))
+
     def test_ci_runs_on_feature_branch_pushes(self):
         workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/build.yml").read_text(
             encoding="utf-8"
