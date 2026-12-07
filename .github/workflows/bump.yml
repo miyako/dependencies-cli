@@ -61,5 +61,5 @@ jobs:
             echo "Version bump did not change any source metadata" >&2
             exit 1
           fi
-          git -c user.name "github-actions[bot]" -c user.email "41898282+github-actions[bot]@users.noreply.github.com" commit -m "Bump version to ${VERSION}"
+          git -c user.name=github-actions[bot] -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -m "Bump version to ${VERSION}"
           git push origin "HEAD:${{ github.ref }}"
