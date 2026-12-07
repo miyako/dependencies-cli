@@ -90,6 +90,13 @@ class ReleasePreflightTests(unittest.TestCase):
         self.assertIn("needs: [version, package]", workflow)
         self.assertIn("gh api --method POST", workflow)
 
+    def test_ci_runs_on_feature_branch_pushes(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/build.yml").read_text(
+            encoding="utf-8"
+        )
+        push_trigger = workflow.split("  pull_request:", 1)[0]
+        self.assertIn('branches: ["**"]', push_trigger)
+
 
 if __name__ == "__main__":
     unittest.main()
